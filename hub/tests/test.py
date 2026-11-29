@@ -12,16 +12,18 @@ import string
 from utils.data_types import detect_data_type
 from utils.type_definitions import get_example_inputs, is_binary_type
 
-seed = random.randint(0, 10_000)
-rnd = random.Random(seed)
-example_param_values = {
-    "string": ''.join(rnd.choices(string.ascii_lowercase, k=10)),
-    "integer": rnd.randint(1, 5),
-    "float": round(rnd.uniform(1, 100), 2),
-}
-
-def test_tools(registry_dir, empty_ok=True):
+def test_tools(registry_dir, seed=None, empty_ok=True):
     registry_path = Path(registry_dir)
+
+    if seed is None:
+        seed = random.randint(0, 10_000)
+
+    rnd = random.Random(seed)
+    example_param_values = {
+        "string": ''.join(rnd.choices(string.ascii_lowercase, k=10)),
+        "integer": rnd.randint(1, 5),
+        "float": round(rnd.uniform(1, 100), 2),
+    }
 
     failed = []
     mismatched = []
@@ -65,7 +67,8 @@ def test_tools(registry_dir, empty_ok=True):
             for runtime in runtimes:
                 try:
                     ok, tool_outputs = test_tool_outputs(
-                        version_dir, tool_bundle, runtime, empty_ok=empty_ok)
+                        version_dir, tool_bundle, runtime,
+                        example_param_values, empty_ok=empty_ok)
                     results[runtime] = tool_outputs
                 except Exception as err:
                     print(f"[Error] Testing {tool_bundle.get('name')} ({runtime}) raised {type(err).__name__}: {err}")
@@ -200,7 +203,7 @@ def run_wasm_tool(bin_name, wasm_path, argv, tool_input, input_files, tmp_path):
 
     return run.get("stdout", ""), run.get("stderr", "")
 
-def test_tool_outputs(tool_dir, tool_bundle, runtime, empty_ok=True):
+def test_tool_outputs(tool_dir, tool_bundle, runtime, example_param_values, empty_ok=True):
     base_dir = os.getcwd()
 
     print(f"[INFO] Testing tool '{tool_bundle['name']}' ({runtime})")
