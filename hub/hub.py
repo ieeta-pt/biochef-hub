@@ -72,7 +72,7 @@ def test_cmd(args):
     else:
         print("Type definition example validation successful")
 
-    failed_tests, mismatched = test_tools(REGISTRY_DIR)
+    failed_tests, mismatched = test_tools(REGISTRY_DIR, seed=args.seed)
     
     if len(failed_tests) > 0:
         # Exits non-zero so the failure reaches CI. Without this the result was
@@ -274,6 +274,7 @@ def main():
     build_parser.set_defaults(func=build_cmd)
 
     test_parser = subparsers.add_parser("test")
+    test_parser.add_argument("--seed", type=int, default=None, help="Random seed to be used for tests")
     test_parser.set_defaults(func=test_cmd)
 
     sbom_parser = subparsers.add_parser("sbom")
@@ -352,18 +353,18 @@ def main():
     run_parser = execution_times_subparsers.add_parser("run")
     run_parser.add_argument("--config", required=True)
     run_parser.add_argument("--output", default="benchmark-results.csv")
-    run_parser.add_argument("--registry-url", default="localhost:5000")
+    run_parser.add_argument("--registry-url", default="registry.biochef.app")
     run_parser.add_argument( "--headless", action=argparse.BooleanOptionalAction, default=True, help="Run browsers in headless mode",)
     run_parser.set_defaults(func=benchmark_execution_times_cmd)
     
     template_parser = execution_times_subparsers.add_parser("template")
     template_parser.add_argument("--tool", required=True)
-    template_parser.add_argument("--registry-url", default="localhost:5000")
+    template_parser.add_argument("--registry-url", default="registry.biochef.app")
     template_parser.add_argument("--output", default="benchmark.yaml")
     template_parser.set_defaults(func=benchmark_template_cmd)
 
     compare_parser = benchmark_subparsers.add_parser("compare-outputs")
-    compare_parser.add_argument("--registry-url", default="localhost:5000", help="OCI registry URL")
+    compare_parser.add_argument("--registry-url", default="registry.biochef.app", help="OCI registry URL")
     compare_parser.set_defaults(func=compare_outputs_cmd)
 
     args = parser.parse_args()
