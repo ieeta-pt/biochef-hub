@@ -1,8 +1,15 @@
 
 import pandas as pd
 import matplotlib.pyplot as plt
+import argparse
+import pandas as pd
+import matplotlib.pyplot as plt
 
-CSV_FILE = "fastp.csv"
+parser = argparse.ArgumentParser(description="Plot execution time comparisons.")
+parser.add_argument("csv_file", help="Input CSV file")
+args = parser.parse_args()
+
+CSV_FILE = args.csv_file
 
 df = pd.read_csv(CSV_FILE)
 df["elapsed_ms"] = pd.to_numeric(df["elapsed_ms"])
@@ -22,7 +29,7 @@ averages = (
 )
 
 # Define ordering.
-size_order = [1, 10, 100, 1000, 3200]
+size_order = sorted(df["size_mb"].unique())
 substrates = ["native", "nodejs", "browser_firefox", "browser_chrome"]
 stdout_modes = ["file", "discard", "capture"]
 
@@ -71,7 +78,7 @@ ax.set_xticklabels([f"{size}MB" for size in size_order])
 ax.legend(title="Substrate - stdout mode", bbox_to_anchor=(1.02, 1), loc="upper left")
 ax.grid(True, which="both", linestyle="--", alpha=0.5)
 
-# plt.yscale("log")
+plt.yscale("log")
 plt.xscale("log")
 plt.tight_layout()
 plt.savefig("execution_time_comparison.pdf", format="pdf", bbox_inches="tight")
