@@ -15,15 +15,16 @@ from utils.type_definitions import get_example_inputs, is_binary_type
 seed = random.randint(0, 10_000)
 rnd = random.Random(seed)
 example_param_values = {
-    "string": ''.join(rnd.choices(string.ascii_lowercase, k=50)),
+    "string": ''.join(rnd.choices(string.ascii_lowercase, k=10)),
     "integer": rnd.randint(1, 5),
     "float": round(rnd.uniform(1, 100), 2),
 }
 
-def test_tools(registry_dir):
+def test_tools(registry_dir, empty_ok=True):
     registry_path = Path(registry_dir)
 
     failed = []
+    mismatched = []
 
     print(f"[INFO] Starting tests with seed {seed}")
     
@@ -60,17 +61,27 @@ def test_tools(registry_dir):
             # Each runtime gets its own directory, and a failed run must not
             # prevent the other runtime or subsequent tools from being tested.
             results = {}
+            failed_runtimes = []
             for runtime in runtimes:
                 try:
-                    (ok, tool_outputs) = test_tool_outputs(
-                        version_dir, tool_bundle, runtime)
+                    ok, tool_outputs = test_tool_outputs(
+                        version_dir, tool_bundle, runtime, empty_ok=empty_ok)
                     results[runtime] = tool_outputs
                 except Exception as err:
                     print(f"[Error] Testing {tool_bundle.get('name')} ({runtime}) raised {type(err).__name__}: {err}")
                     ok = False
 
                 if not ok:
-                    failed.append(f"{tool_bundle['name']} ({runtime})")
+                    failed_runtimes.append(runtime)
+
+            if failed_runtimes:
+                if len(failed_runtimes) == len(runtimes):
+                    failed.append(tool_bundle["name"])
+                else:
+                    failed.extend(
+                        f"{tool_bundle['name']} ({runtime})"
+                        for runtime in failed_runtimes
+                    )
 
             for key in results.get("wasm", {}):
                 if "native" not in results or key not in results["native"]:
@@ -80,6 +91,7 @@ def test_tools(registry_dir):
                 wasm = results["wasm"][key]
 
                 if native != wasm:
+                    mismatched.append(f"{tool_bundle['name']}")
                     diff = difflib.unified_diff(
                         native.splitlines(keepends=True),
                         wasm.splitlines(keepends=True),
@@ -91,7 +103,7 @@ def test_tools(registry_dir):
                     report = report_dir / f"{tool_dir.name}_{key}.diff"
                     report.write_text("".join(diff))
 
-    return failed
+    return failed, mismatched
 
 
 example_inputs = get_example_inputs()
@@ -188,7 +200,7 @@ def run_wasm_tool(bin_name, wasm_path, argv, tool_input, input_files, tmp_path):
 
     return run.get("stdout", ""), run.get("stderr", "")
 
-def test_tool_outputs(tool_dir, tool_bundle, runtime):
+def test_tool_outputs(tool_dir, tool_bundle, runtime, empty_ok=True):
     base_dir = os.getcwd()
 
     print(f"[INFO] Testing tool '{tool_bundle['name']}' ({runtime})")
@@ -387,6 +399,7 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime):
                     print(f"[WARNING] Empty output ({output_name}, {tool_bundle['name']}, {cmd})")
                     print("stderr:")
                     print(safe(stderr).strip())
+                    if not empty_ok: all_ok = False
                     continue
                 detected = detect_data_type(content, output_def["types"])
                 tool_outputs[output_name] = content

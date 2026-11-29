@@ -39,7 +39,7 @@ async function main() {
       noInitialRun: true,
 
       locateFile: (file) => {
-          return path.join(path.dirname(resolved), file);
+        return path.join(path.dirname(resolved), file);
       },
 
       print: line => {
@@ -92,20 +92,44 @@ async function main() {
       "/work"
     );
 
-    // Translate arguments referring to files in the working directory.
+    // Mount original input file directories.
+    FS.mkdir("/inputs");
+
+    const inputFiles = spec.input_files || [];
+
+    inputFiles.forEach((file, index) => {
+      const absoluteFile = path.resolve(file);
+      const parentDir = path.dirname(absoluteFile);
+
+      if (!fs.existsSync(absoluteFile)) {
+        throw new Error(`Input file not found: ${absoluteFile}`);
+      }
+
+      const mountPoint = `/inputs/${index}`;
+
+      FS.mkdir(mountPoint);
+
+      FS.mount(
+        NODEFS,
+        { root: parentDir },
+        mountPoint
+      );
+    });
+
+    // Translate original file paths into mounted paths.
     const argv = (spec.argv || []).map(arg => {
       if (typeof arg !== "string") {
         return arg;
       }
 
-      const resolvedArg = path.resolve(cwd, arg);
+      const absoluteArg = path.resolve(cwd, arg);
 
-      if (
-        resolvedArg.startsWith(cwd + path.sep) &&
-        fs.existsSync(resolvedArg) &&
-        fs.statSync(resolvedArg).isFile()
-      ) {
-        return `/work/${path.relative(cwd, resolvedArg).split(path.sep).join("/")}`;
+      const index = inputFiles.findIndex(
+        file => path.resolve(file) === absoluteArg
+      );
+
+      if (index !== -1) {
+        return `/inputs/${index}/${path.basename(inputFiles[index])}`;
       }
 
       return arg;

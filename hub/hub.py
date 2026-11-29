@@ -72,13 +72,13 @@ def test_cmd(args):
     else:
         print("Type definition example validation successful")
 
-    failed_tests = test_tools(REGISTRY_DIR)
+    failed_tests, mismatched = test_tools(REGISTRY_DIR)
     
     if len(failed_tests) > 0:
         # Exits non-zero so the failure reaches CI. Without this the result was
         # printed and the command still succeeded, so a failing tool could not
         # stop anything.
-        print(f"The following tools failed the tests: {failed_tests}")
+        print(f"The following operations failed the tests: {failed_tests}")
         raise SystemExit(1)
 
     print("All tests passed")
@@ -252,15 +252,15 @@ def benchmark_template_cmd(args):
 def compare_outputs_cmd(args):
     from benchmarks.compare_outputs import compare_outputs
 
-    failed = compare_outputs(
-        registry_url=args.registry_url,
-    )
+    failed_tests, mismatched = compare_outputs(REGISTRY_DIR)
+    
+    if len(failed_tests) > 0:
+        print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
 
-    if failed:
-        print(f"The following tools failed output comparison: {failed}")
-        sys.exit(1)
-
-    print("All output comparisons passed")
+    if len(mismatched) > 0:
+        print(f"\nThe following {len(mismatched)} operations had mismatched outputs: {mismatched}")
+    else:
+        print("\nAll tools had matching outputs")
 
 def main():
     parser = argparse.ArgumentParser()

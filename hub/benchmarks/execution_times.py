@@ -9,6 +9,7 @@ import subprocess
 from pathlib import Path
 from threading import Thread
 from http.server import HTTPServer, SimpleHTTPRequestHandler
+from urllib.parse import urlencode
 
 import dotenv
 
@@ -31,23 +32,6 @@ BROWSER_URL = os.getenv(
     "BROWSER_URL",
     "http://localhost:8000/benchmarks/execution_times_aioli.html"
 )
-
-
-def prepare_scenario_files(scenario, workdir):
-    files = []
-
-    for file in scenario.get("files", []):
-        source = Path(file).resolve()
-
-        if not source.is_file():
-            raise FileNotFoundError(f"Scenario file not found: {source}")
-
-        destination = Path(workdir) / source.name
-        shutil.copy2(source, destination)
-        files.append(destination)
-
-    return files
-
 
 def run_native(tool_bin, command, workdir, stdout_mode):
     output_path = Path(workdir) / "output.txt"
@@ -89,13 +73,14 @@ def run_native(tool_bin, command, workdir, stdout_mode):
     return elapsed
 
 
-def run_node(tool_bin, command, workdir, stdout_mode):
+def run_node(tool_bin, command, workdir, stdout_mode, files):
     spec_path = Path(workdir) / "spec.json"
 
     spec_path.write_text(json.dumps({
         "argv": command.split(),
         "cwd": str(Path(workdir).resolve()),
         "stdout_mode": stdout_mode,
+        "input_files": [str(Path(f).resolve()) for f in files],
         "output_file": "output.txt",
     }))
 
@@ -130,8 +115,14 @@ def run_node(tool_bin, command, workdir, stdout_mode):
     return result["elapsed_ms"]
 
 
-def run_browser(driver, tool_repo, command, files, stdout_mode):
-    driver.refresh()
+def run_browser(driver, tool_repo, command, files, stdout_mode, registry_url):
+    if not registry_url.startswith(("http://", "https://")):
+        protocol = "http://" if "localhost" in registry_url else "https://"
+        registry_url = protocol + registry_url
+
+    base_url = driver.current_url.split("?")[0]
+    driver.get(f"{base_url}?{urlencode({'registry_url': registry_url})}")
+
     wait = WebDriverWait(driver, 5*60)
 
     wait.until(lambda d: d.find_element(By.ID, "toolSelect").is_enabled())
@@ -157,12 +148,18 @@ def run_browser(driver, tool_repo, command, files, stdout_mode):
         'document.getElementById("execution_time").textContent = "";'
     )
 
+    driver.execute_script("window.benchmarkError = null;")
     driver.find_element(By.ID, "run").click()
-
+    
     wait.until(lambda d: (
-        d.find_element(By.ID, "execution_time").text.startswith("Elapsed:")
-        and d.find_element(By.ID, "run").is_enabled()
+        d.execute_script("return window.benchmarkError !== null;")
+        or d.find_element(By.ID, "execution_time").text.startswith("Elapsed:")
     ))
+
+    error = driver.execute_script("return window.benchmarkError;")
+
+    if error:
+        raise RuntimeError(error)
 
     return float(
         driver.find_element(By.ID, "execution_time").text
@@ -181,6 +178,7 @@ def benchmark(
     preparation_runs,
     measured_runs,
     stdout_mode,
+    registry_url,
     tool_bin=None,
     workdir=None,
     driver=None,
@@ -200,12 +198,25 @@ def benchmark(
 
             elif substrate == "nodejs":
                 elapsed = run_node(
-                    tool_bin, command, workdir, stdout_mode
+                    tool_bin, command, workdir, stdout_mode, files
                 )
 
             else:
+                browser_command = command
+
+                for file in files:
+                    browser_command = browser_command.replace(
+                        str(Path(file).resolve()),
+                        Path(file).name
+                    )
+
                 elapsed = run_browser(
-                    driver, tool_repo, command, files, stdout_mode
+                    driver,
+                    tool_repo,
+                    browser_command,
+                    files,
+                    stdout_mode,
+                    registry_url
                 )
 
         except (subprocess.TimeoutExpired, TimeoutException):
@@ -276,6 +287,7 @@ class SilentHTTPRequestHandler(SimpleHTTPRequestHandler):
         pass
 
 
+
 def benchmark_execution_times(
     benchmark_config,
     output,
@@ -290,10 +302,9 @@ def benchmark_execution_times(
     substrates = benchmark_config["substrates"]
 
     results = []
-    
-    Path("./tmp").mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(dir="./tmp") as tmpdir:
+    all_results = []
 
+    with tempfile.TemporaryDirectory() as tmpdir:
         oras_client.pull(
             target=(
                 f"{registry_url}/{CATALOG_PACKAGE}-"
@@ -325,25 +336,33 @@ def benchmark_execution_times(
         try:
             for scenario in benchmark_config["scenarios"]:
                 scenario_name = scenario.get("name", "default")
-                command = scenario["command"]
                 stdout_mode = scenario.get("stdout_mode", "file")
 
                 scenario_dir = Path(tmpdir) / scenario_name
-                scenario_dir.mkdir()
+                scenario_dir.mkdir(parents=True, exist_ok=True)
 
-                files = prepare_scenario_files(
-                    scenario,
-                    scenario_dir,
-                )
+                try:
+                    files = [
+                        Path(file).resolve()
+                        for file in scenario.get("files", [])
+                    ]
 
-                print(f"\nRunning scenario: {scenario_name}")
-                print(f"Command: {command}")
+                    command = scenario["command"].format(files=files)
 
-                for substrate in substrates:
+                    print(f"\nRunning scenario: {scenario_name}")
+                    print(f"Command: {command}")
 
-                    if substrate.startswith("browser_"):
-                        browser = substrate.replace("browser_", "")
-                        driver = create_browser(browser, headless)
+                    for substrate in substrates:
+                        if substrate.startswith("browser_"):
+                            browser = substrate.replace("browser_", "")
+                            driver = create_browser(browser, headless)
+                            extra_args = {"driver": driver}
+                        else:
+                            driver = None
+                            extra_args = {
+                                "tool_bin": tool_bin,
+                                "workdir": scenario_dir,
+                            }
 
                         try:
                             results.extend(benchmark(
@@ -355,53 +374,42 @@ def benchmark_execution_times(
                                 warmup,
                                 runs,
                                 stdout_mode,
-                                driver=driver,
+                                registry_url,
+                                **extra_args,
                             ))
-
                         finally:
-                            driver.quit()
+                            if driver is not None:
+                                driver.quit()
 
-                    else:
-                        results.extend(benchmark(
-                            substrate,
-                            tool_repo,
-                            command,
-                            files,
-                            scenario_name,
-                            warmup,
-                            runs,
-                            stdout_mode,
-                            tool_bin=tool_bin,
-                            workdir=scenario_dir,
-                        ))
+                    with open(output, "a", newline="") as f:
+                        writer = csv.DictWriter(
+                            f,
+                            fieldnames=[
+                                "tool",
+                                "scenario",
+                                "substrate",
+                                "run_number",
+                                "elapsed_ms",
+                                "status"
+                            ],
+                        )
 
-                with open(output, "a", newline="") as f:
-                    writer = csv.DictWriter(
-                        f,
-                        fieldnames=[
-                            "tool",
-                            "scenario",
-                            "substrate",
-                            "run_number",
-                            "elapsed_ms",
-                            "status"
-                        ],
-                    )
+                        if f.tell() == 0:
+                            writer.writeheader()
 
-                    if f.tell() == 0:
-                        writer.writeheader()
+                        writer.writerows(results)
 
-                    writer.writerows(results)
+                    all_results.extend(results)
+                    results.clear()
 
-                results.clear()
+                    print(f"\nResults saved to {output}")
 
-                print(f"\nResults saved to {output}")
+                finally:
+                    shutil.rmtree(scenario_dir, ignore_errors=True)
 
         finally:
-            for driver in drivers.values():
-                driver.quit()
             httpd.shutdown()
             server_thread.join()
             httpd.server_close()
 
-    return results
+    return all_results

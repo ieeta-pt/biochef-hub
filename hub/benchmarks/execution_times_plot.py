@@ -2,7 +2,7 @@
 import pandas as pd
 import matplotlib.pyplot as plt
 
-CSV_FILE = "benchmark-results.csv"
+CSV_FILE = "fastp.csv"
 
 df = pd.read_csv(CSV_FILE)
 df["elapsed_ms"] = pd.to_numeric(df["elapsed_ms"])
@@ -49,6 +49,9 @@ for substrate in substrates:
             (averages["stdout_mode"] == mode)
         ].set_index("size_mb").reindex(size_order)
 
+        if subset["elapsed_ms"].isna().all():
+            continue
+
         ax.plot(
             size_order,
             subset["elapsed_ms"],
@@ -71,4 +74,5 @@ ax.grid(True, which="both", linestyle="--", alpha=0.5)
 # plt.yscale("log")
 plt.xscale("log")
 plt.tight_layout()
+plt.savefig("execution_time_comparison.pdf", format="pdf", bbox_inches="tight")
 plt.show()

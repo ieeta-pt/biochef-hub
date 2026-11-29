@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html>
 
@@ -38,8 +39,10 @@
     <script type="module">
         import Aioli from './aioli/aioli.mjs';
 
-        const REGISTRY_URL = "https://registry.biochef.app";
         const INDEX_REPO = "biochef-plugins-index";
+
+        const params = new URLSearchParams(window.location.search);
+        const REGISTRY_URL = params.get("registry_url") || "registry.biochef.app"
 
         const toolSelect = document.getElementById("toolSelect");
         const inputFile = document.getElementById("inputFile");

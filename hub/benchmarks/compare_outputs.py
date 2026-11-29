@@ -80,13 +80,15 @@ def download_bundles(registry_url, output_dir):
 
     (output_dir / "index.json").unlink()
 
-
 def compare_outputs(registry_url, output_dir="comparison-bundles"):
     output_dir = Path(output_dir)
 
     if not output_dir.exists():
         download_bundles(registry_url, output_dir)
 
-    failed = test_tools(output_dir)
+    failed, mismatched = test_tools(
+        output_dir,
+        empty_ok=False,
+    )
 
-    return failed
+    return failed, mismatched
