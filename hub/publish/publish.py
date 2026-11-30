@@ -29,9 +29,9 @@ def get_oras_client(registry_url):
         client = oras.client.OrasClient(hostname=registry_url, insecure=True)
     else:
         load_dotenv()
-        username = os.getenv("REGISTRY_USERNAME")
-        token = os.getenv("REGISTRY_PASSWORD")
-        oras_auth = os.getenv("ORAS_AUTH_BACKEND")
+        username = os.getenv("REGISTRY_USERNAME", " ")
+        token = os.getenv("REGISTRY_PASSWORD", " ")
+        oras_auth = os.getenv("ORAS_AUTH_BACKEND", "token")
         oras_insecure = True if os.getenv("ORAS_INSECURE") == "true" else False
 
         if not username or not token:
