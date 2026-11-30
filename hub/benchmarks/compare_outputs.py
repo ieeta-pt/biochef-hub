@@ -80,7 +80,7 @@ def download_bundles(registry_url, output_dir):
 
     (output_dir / "index.json").unlink()
 
-def compare_outputs(registry_url, output_dir="comparison-bundles"):
+def compare_outputs(registry_url, output_dir="comparison-bundles", seed=None):
     output_dir = Path(output_dir)
 
     if not output_dir.exists():
@@ -89,6 +89,7 @@ def compare_outputs(registry_url, output_dir="comparison-bundles"):
     failed, mismatched = test_tools(
         output_dir,
         empty_ok=False,
+        seed=seed
     )
 
     return failed, mismatched

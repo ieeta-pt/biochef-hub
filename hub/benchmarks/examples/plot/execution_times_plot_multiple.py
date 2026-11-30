@@ -11,7 +11,6 @@ FILES = {
 
 SUBSTRATE_ORDER = [
     "native",
-    "nodejs",
     "browser_firefox",
     "browser_chrome",
 ]
@@ -20,14 +19,12 @@ SUBSTRATE_ORDER = [
 # Remove entries from this list to hide them from the plots and legend.
 ACTIVE_SUBSTRATES = [
     "native",
-    # "nodejs",
     "browser_firefox",
     "browser_chrome",
 ]
 
 SUBSTRATE_LABELS = {
     "native": "Native",
-    "nodejs": "Node.js",
     "browser_firefox": "Firefox",
     "browser_chrome": "Chrome",
 }
@@ -35,7 +32,6 @@ SUBSTRATE_LABELS = {
 # Explicit colours for each execution environment.
 COLORS = {
     "native": "tab:green",
-    "nodejs": "gold",
     "browser_firefox": "tab:orange",
     "browser_chrome": "tab:red",
 }

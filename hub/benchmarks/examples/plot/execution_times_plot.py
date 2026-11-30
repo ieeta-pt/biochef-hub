@@ -30,13 +30,12 @@ averages = (
 
 # Define ordering.
 size_order = sorted(df["size_mb"].unique())
-substrates = ["native", "nodejs", "browser_firefox", "browser_chrome"]
+substrates = ["native", "browser_firefox", "browser_chrome"]
 stdout_modes = ["file", "discard", "capture"]
 
 # Color per substrate, line style per stdout mode.
 colors = {
     "native": "tab:green",
-    "nodejs": "gold",
     "browser_firefox": "tab:orange",
     "browser_chrome": "tab:red",
 }
@@ -78,7 +77,7 @@ ax.set_xticklabels([f"{size}MB" for size in size_order])
 ax.legend(title="Substrate - stdout mode", bbox_to_anchor=(1.02, 1), loc="upper left")
 ax.grid(True, which="both", linestyle="--", alpha=0.5)
 
-plt.yscale("log")
+# plt.yscale("log")
 plt.xscale("log")
 plt.tight_layout()
 plt.savefig("execution_time_comparison.pdf", format="pdf", bbox_inches="tight")

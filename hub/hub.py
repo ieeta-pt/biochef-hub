@@ -252,7 +252,7 @@ def benchmark_template_cmd(args):
 def compare_outputs_cmd(args):
     from benchmarks.compare_outputs import compare_outputs
 
-    failed_tests, mismatched = compare_outputs(REGISTRY_DIR)
+    failed_tests, mismatched = compare_outputs(REGISTRY_DIR, seed=args.seed)
     
     if len(failed_tests) > 0:
         print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
@@ -365,6 +365,7 @@ def main():
 
     compare_parser = benchmark_subparsers.add_parser("compare-outputs")
     compare_parser.add_argument("--registry-url", default="registry.biochef.app", help="OCI registry URL")
+    compare_parser.add_argument("--seed", type=int, default=None, help="Random seed to be used for the comparison tests")
     compare_parser.set_defaults(func=compare_outputs_cmd)
 
     args = parser.parse_args()
