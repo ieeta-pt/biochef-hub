@@ -27,7 +27,7 @@ FASTQ_URL = (
     "DRR002/DRR002005/DRR002005.fastq.gz"
 )
 
-FASTA_SIZES_MB = [1, 10, 100, 1000, 2000]
+FASTA_SIZES_MB = [1, 10, 100, 1000, 2000, 3000]
 FASTQ_SIZES_MB = [1, 10, 100, 1000, 2000, 3000]
 
 
@@ -93,7 +93,7 @@ def create_fasta_datasets(source):
             print(f"Skipping {destination}: already exists")
             continue
 
-        target_size = size_mb * 1024 * 1024
+        target_size = size_mb * 1_000_000
         written = 0
 
         with source.open("rb") as src, destination.open("wb") as dst:
@@ -106,34 +106,43 @@ def create_fasta_datasets(source):
 
         print(
             f"{destination.name}: "
-            f"{written / (1024 * 1024):.2f} MiB"
+            f"{written / 1_000_000:.2f} MB"
         )
-
 
 # ---------------------------------------------------------------------
 # FASTQ
 # ---------------------------------------------------------------------
 
 def download_fastq(destination):
-    if destination.exists() and destination.stat().st_size > 0:
-        print(f"Using existing FASTQ download: {destination}")
+    if destination.exists() and destination.stat().st_size >= 2_046_760_494:
+        print(f"FASTQ source already downloaded: {destination}")
         return
 
-    print(f"Downloading FASTQ dataset (DRR002005)...")
+    print("Downloading FASTQ dataset (DRR002005)...")
 
-    subprocess.run(
-        [
+    while True:
+        result = subprocess.run([
             "curl",
             "-L",
             "--fail",
             "--retry", "5",
-            "--retry-delay", "3",
+            "--retry-delay", "10",
+            "--connect-timeout", "30",
+            "--max-time", "3600",
             "-C", "-",
             "-o", str(destination),
             FASTQ_URL,
-        ],
-        check=True,
-    )
+        ])
+
+        if result.returncode == 0:
+            break
+
+        print(
+            f"Download interrupted (exit code {result.returncode}). "
+            "Retrying from the existing partial file in 15 seconds..."
+        )
+        import time
+        time.sleep(15)
 
     print(f"Downloaded FASTQ source: {destination}")
 

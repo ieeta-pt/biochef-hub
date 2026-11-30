@@ -56,8 +56,8 @@ scenarios:
       - benchmarks/examples/files/fasta/homo_sapiens_2000MB.fasta
     command: "seq -r {files[0]}"
 
-  - name: 3200MB-file
+  - name: 3000MB-file
     stdout_mode: file
     files:
-      - benchmarks/examples/files/fasta/homo_sapiens.fasta
+      - benchmarks/examples/files/fasta/homo_sapiens_3000MB.fasta
     command: "seq -r {files[0]}"
