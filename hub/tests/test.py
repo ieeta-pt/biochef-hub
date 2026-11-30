@@ -156,6 +156,7 @@ def run_wasm_tool(wasm_path, argv, tool_input, input_files, tmp_path):
     # path treats it, since some tools exit non-zero by design.
     if run.get("exitCode"):
         print(f"[WARNING] Tool exited with status {run['exitCode']}")
+        print(safe(run.get("stderr")).strip()[:600])
 
     return run.get("stdout", ""), run.get("stderr", "")
 
@@ -197,6 +198,16 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime):
                 if not parameter.get("required"):
                     continue
 
+                # A flag ending in "=" (-chrom=) takes its value in the same
+                # argument, as the app and the agent pass it.
+                flag = parameter.get("flag") or ""
+                if flag.endswith("=") and parameter.get("type") != "flag":
+                    value = parameter.get("default")
+                    if value is None:
+                        value = example_param_values.get(parameter.get("type"), "")
+                    cmd.append(f"{flag}{value}")
+                    continue
+
                 if parameter.get("flag"):
                     cmd.append(parameter["flag"])
 
@@ -215,15 +226,25 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime):
                     print(f"[WARNING] No example for input {input_def['name']} ({input_type})")
                     continue
 
+                example = example_inputs[input_type]
+
                 if input_def["mode"] == "stdin":
-                    tool_input = example_inputs[input_type].rstrip("\n") + "\n"
+                    # The harnesses pass stdin as text, which cannot carry
+                    # a binary example.
+                    if isinstance(example, bytes):
+                        print(f"[WARNING] No text example for stdin input {input_def['name']} ({input_type})")
+                        continue
+                    tool_input = example.rstrip("\n") + "\n"
 
                 elif input_def["mode"] == "file":
                     file_name = f"input_{input_def['name']}.txt"
                     file_path = tmp_path / file_name
 
-                    with open(file_path, "w") as f:
-                        f.write(example_inputs[input_type].rstrip("\n") + "\n")
+                    if isinstance(example, bytes):
+                        file_path.write_bytes(example)
+                    else:
+                        with open(file_path, "w") as f:
+                            f.write(example.rstrip("\n") + "\n")
 
                     input_files.append(file_name)
 
@@ -286,6 +307,7 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime):
                     return False
                 if result.returncode:
                     print(f"[WARNING] Tool exited with status {result.returncode}")
+                    print(safe(stderr).strip()[:600])
 
             all_ok = True
 
@@ -330,10 +352,17 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime):
                     print(f"[TODO] Unsupported output mode: {output_def}")
                     all_ok = False
                     continue
+                
+                # Check for empty output before type detection since TEXT accepts anything.
+                if not content.strip():
+                    print(f"[WARNING] Empty output ({output_name}, {tool_bundle['name']}, {cmd})")
+                    print("stderr:")
+                    print(safe(stderr).strip())
+                    continue
                 detected = detect_data_type(content, output_def["types"])
 
                 if not detected:
-                    print(f"[WARNING] Empty output ({output_name}, {tool_bundle['name']}, {cmd})")
+                    print(f"[WARNING] Output matches none of its declared types ({output_name}, {tool_bundle['name']}, {cmd})")
                     print("stderr:")
                     print(safe(stderr).strip())
                 elif detected not in output_def["types"]:
