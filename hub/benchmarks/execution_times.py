@@ -22,10 +22,6 @@ from publish.publish import get_oras_client
 
 dotenv.load_dotenv()
 
-REGISTRY_USERNAME = os.getenv("REGISTRY_USERNAME", "username")
-REGISTRY_PASSWORD = os.getenv("REGISTRY_PASSWORD", "password")
-REGISTRY_INSECURE = os.getenv("REGISTRY_INSECURE", "true").lower() == "true"
-ORAS_AUTH_BACKEND = os.getenv("ORAS_AUTH_BACKEND", "token")
 CATALOG_PACKAGE = os.getenv("CATALOG_PACKAGE", "biochef-plugins")
 
 BROWSER_URL = os.getenv(
@@ -294,7 +290,7 @@ def benchmark_execution_times(
     registry_url,
     headless,
 ):
-    oras_client = get_oras_client(registry_url)
+    oras_client = get_oras_client(registry_url, login=False)
 
     tool_repo = benchmark_config["tool"]
     runs = benchmark_config["runs"]

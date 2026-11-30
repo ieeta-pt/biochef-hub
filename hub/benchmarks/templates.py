@@ -13,7 +13,7 @@ def generate_execution_times_template(
     registry_url,
     output,
 ):
-    oras_client = get_oras_client(registry_url)
+    oras_client = get_oras_client(registry_url, login=False)
 
     with tempfile.TemporaryDirectory() as tmpdir:
         oras_client.pull(

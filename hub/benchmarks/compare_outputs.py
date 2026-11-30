@@ -16,7 +16,7 @@ CATALOG_PACKAGE = os.getenv("CATALOG_PACKAGE", "biochef-plugins")
 def download_bundles(registry_url, output_dir):
     output_dir.mkdir(parents=True)
 
-    client = get_oras_client(registry_url)
+    client = get_oras_client(registry_url, login=False)
 
     client.pull(
         target=f"{registry_url}/{CATALOG_PACKAGE}-index:index",
