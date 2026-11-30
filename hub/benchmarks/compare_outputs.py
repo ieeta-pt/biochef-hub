@@ -5,29 +5,18 @@ import shutil
 from pathlib import Path
 
 import dotenv
-import oras.client
 
 from tests.test import test_tools
-
+from publish.publish import get_oras_client
 
 dotenv.load_dotenv()
 
-REGISTRY_USERNAME = os.getenv("REGISTRY_USERNAME", "username")
-REGISTRY_PASSWORD = os.getenv("REGISTRY_PASSWORD", "password")
-REGISTRY_INSECURE = os.getenv("REGISTRY_INSECURE", "true").lower() == "true"
-ORAS_AUTH_BACKEND = os.getenv("ORAS_AUTH_BACKEND", "token")
 CATALOG_PACKAGE = os.getenv("CATALOG_PACKAGE", "biochef-plugins")
 
 def download_bundles(registry_url, output_dir):
     output_dir.mkdir(parents=True)
 
-    client = oras.client.OrasClient(
-        hostname=registry_url,
-        insecure=REGISTRY_INSECURE,
-        auth_backend=ORAS_AUTH_BACKEND,
-    )
-
-    client.login(username=REGISTRY_USERNAME, password=REGISTRY_PASSWORD)
+    client = get_oras_client(registry_url)
 
     client.pull(
         target=f"{registry_url}/{CATALOG_PACKAGE}-index:index",
@@ -50,7 +39,7 @@ def download_bundles(registry_url, output_dir):
 
         tool_id = bundle["id"]
         bin_name = bundle["bin"]
-        version_dir = output_dir / tool_id / "latest"
+        version_dir = output_dir / tool_id / bundle["version"]
 
         version_dir.mkdir(parents=True, exist_ok=True)
 
@@ -80,7 +69,7 @@ def download_bundles(registry_url, output_dir):
 
     (output_dir / "index.json").unlink()
 
-def compare_outputs(registry_url, output_dir="comparison-bundles", seed=None):
+def compare_outputs(registry_url, output_dir="tool-bundles", seed=None):
     output_dir = Path(output_dir)
 
     if not output_dir.exists():

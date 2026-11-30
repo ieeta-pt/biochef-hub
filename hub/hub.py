@@ -252,7 +252,7 @@ def benchmark_template_cmd(args):
 def compare_outputs_cmd(args):
     from benchmarks.compare_outputs import compare_outputs
 
-    failed_tests, mismatched = compare_outputs(REGISTRY_DIR, seed=args.seed)
+    failed_tests, mismatched = compare_outputs(args.registry_url, seed=args.seed)
     
     if len(failed_tests) > 0:
         print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
