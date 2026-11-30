@@ -1,175 +1,229 @@
 # BioChef Hub
 
-Build-and-publish system for BioChef. Validates recipes from `biochef-recipes`, compiles to **WASM** (biowasm/emscripten) and/or **native tarball** or **WES**, runs tiny tests, generates **SBOM** and **SLSA**, signs with **cosign**, and publishes signed bundles to the **BioChef Registry**.
+BioChef Hub is a Python command-line application for validating tool recipes, building bioinformatics tools for WebAssembly and native Linux, testing their operations, and distributing the resulting artifacts through OCI-compatible registries.
 
+Each tool is described by a declarative YAML recipe specifying its source, build configurations, and available operations. BioChef Hub provides commands to manage the tool integration process, generate software bills of materials (SBOMs), publish and verify artifacts, and benchmark execution performance.
 
-## How it works
+Some commands require additional configuration, credentials, or external services.
 
-1. A PR in `biochef-recipes` adds a `biochef.yaml` and tiny tests.
-2. The recipes repo **uses** this repo’s reusable GitHub Actions workflow.
-3. Hub validates, builds, tests, creates SBOM/SLSA, signs, and **publishes** to the Registry.
-4. Hub updates the signed `index.json`.
+## Setup
 
-> Reusable workflows run in the **caller** workspace. This workflow checks out the Hub source to build the CLI before use.
-
-
-## Repository layout
-
-```
-biochef-hub/
-├─ cmd/hub/                      # CLI: build | test | sbom | attest | publish | index
-├─ internal/
-│  ├─ builders/                  # biowasm, biowasm-fork, emscripten, native
-│  ├─ packagers/                 # wasm, oci, native-tar, wes
-│  ├─ sign/                      # cosign + SRI
-│  ├─ publish/                   # upload + index signer
-│  ├─ provenance/                # SLSA attestation
-│  └─ spec/                      # biochef.yaml validation
-├─ docker/                       # Builder images
-│  ├─ builder.Dockerfile
-│  └─ emscripten.Dockerfile
-├─ .github/workflows/
-│  └─ build-recipe.yml           # reusable workflow
-├─ templates/
-│  ├─ recipe/biochef.yaml        # sample recipe
-│  └─ ci/recipes.workflow.yml    # sample caller workflow
-└─ README.md
-```
-
-
-## Reusable workflow (called by `biochef-recipes`)
-
-```yaml
-# biochef-hub/.github/workflows/build-recipe.yml
-name: Build BioChef Recipe
-on:
-  workflow_call:
-    inputs:
-      registry_url:
-        required: true
-        type: string
-    secrets:
-      COSIGN_KEY: { required: true }                       # if using key-based signing
-      REGISTRY_S3_ACCESS_KEY_ID: { required: true }
-      REGISTRY_S3_SECRET_ACCESS_KEY: { required: true }
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write   # needed if you switch to keyless OIDC signing
-      contents: read
-    steps:
-      # 1) Checkout caller (biochef-recipes)
-      - uses: actions/checkout@v4
-
-      # 2) Checkout Hub source into .hub/
-      - uses: actions/checkout@v4
-        with:
-          repository: biochef-org/biochef-hub
-          path: .hub
-
-      # 3) Build Hub CLI
-      - uses: actions/setup-go@v5
-        with: { go-version: '1.22.x' }
-      - run: go build -o hub ./.hub/cmd/hub
-
-      # (Optional) Node validator if kept separate from CLI
-      # - uses: actions/setup-node@v4
-      # - run: npx biochef-validate ./**/biochef.yaml
-
-      # 4) Validate, build, test
-      - run: ./hub validate ./**/biochef.yaml
-      - run: ./hub build
-      - run: ./hub test --golden ./tests
-
-      # 5) SBOM + SLSA
-      - run: ./hub sbom && ./hub attest
-
-      # 6) Install cosign (required for signing)
-      - uses: sigstore/cosign-installer@v3
-
-      # 7) Sign bundle (key-based; for keyless, omit --key and ensure id-token: write)
-      - env: { COSIGN_PASSWORD: "" }
-        run: ./hub sign --key "${{ secrets.COSIGN_KEY }}"
-
-      # 8) Publish to Registry and update signed index
-      - env:
-          REGISTRY_URL: ${{ inputs.registry_url }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.REGISTRY_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.REGISTRY_S3_SECRET_ACCESS_KEY }}
-        run: ./hub publish --registry "$REGISTRY_URL"
-      - run: ./hub index --sign
-```
-
-**Caller example in `biochef-recipes`**
-
-```yaml
-# biochef-recipes/.github/workflows/recipes.yml
-name: Recipes CI
-on: [pull_request, push]
-jobs:
-  build_recipe:
-    uses: biochef-org/biochef-hub/.github/workflows/build-recipe.yml@main
-    with:
-      registry_url: s3://registry.biochef.org/
-    secrets: inherit
-```
-
-> Alternative: use a container image `ghcr.io/biochef-org/hub:latest` with the CLI preinstalled to simplify the job.
-
-
-## Build strategies
-
-* **WASM**: `strategy: auto` tries **biowasm** first; fallback **emscripten** is defined in the recipe.
-* **Local**: either `native/<os-arch>.tar.zst` or OCI image by digest.
-* **Remote**: WES/TES via `wdl|cwl|nf`.
-* **Federated**: `runtime/federated/*` for trainers/adapters.
-
-
-## Secrets
-
-* `COSIGN_KEY` for signing (omit for keyless OIDC).
-* Registry credentials (S3/GCS).
-* Optional GHCR creds if pushing images.
-
-
-## Security
-
-* **Signing**: Sigstore **cosign** for bundles and `index.json`.
-* **Provenance**: **SLSA** attestations.
-* **Licensing**: **SPDX** checks.
-* **Integrity**: **SRI** hashes verified by clients.
-
-**References**
-
-* Cosign docs: [https://docs.sigstore.dev/cosign/](https://docs.sigstore.dev/cosign/) ([Sigstore][1])
-* Cosign quickstart (sign/verify): [https://docs.sigstore.dev/quickstart/quickstart-cosign/](https://docs.sigstore.dev/quickstart/quickstart-cosign/) ([Sigstore][2])
-* Cosign installer GitHub Action: [https://github.com/sigstore/cosign-installer](https://github.com/sigstore/cosign-installer) ([GitHub][3])
-* OIDC in Fulcio (GitHub Actions id-token, issuer values): [https://docs.sigstore.dev/certificate_authority/oidc-in-fulcio/](https://docs.sigstore.dev/certificate_authority/oidc-in-fulcio/) ([Sigstore][4])
-* GitHub reusable workflows: [https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows) ([GitHub Docs][5])
-* SLSA spec: [https://slsa.dev/](https://slsa.dev/) and [https://slsa.dev/spec/v1.0/about](https://slsa.dev/spec/v1.0/about) ([SLSA][6])
-* SPDX: [https://spdx.dev/](https://spdx.dev/) and License list [https://spdx.org/licenses/](https://spdx.org/licenses/) ([spdx.dev][7])
-* MDN SRI: [https://developer.mozilla.org/en-US/docs/Web/Security/Subresource_Integrity](https://developer.mozilla.org/en-US/docs/Web/Security/Subresource_Integrity) ([developer.mozilla.org][8])
-* GA4GH WES: [https://github.com/ga4gh/workflow-execution-service-schemas](https://github.com/ga4gh/workflow-execution-service-schemas) and docs [https://ga4gh.github.io/workflow-execution-service-schemas/docs/](https://ga4gh.github.io/workflow-execution-service-schemas/docs/) ([GitHub][9])
-* GA4GH TES: [https://github.com/ga4gh/task-execution-schemas](https://github.com/ga4gh/task-execution-schemas) and docs [https://ga4gh.github.io/task-execution-schemas/docs/](https://ga4gh.github.io/task-execution-schemas/docs/) ([GitHub][10])
-
-
-## Local development
+Navigate to the `hub/` directory:
 
 ```bash
-# build CLI
-go build -o bin/hub ./cmd/hub
-# run without installing
-go run ./cmd/hub --help
-
-# typical tasks
-bin/hub validate ./**/biochef.yaml
-bin/hub build
-bin/hub test --golden ./tests
-bin/hub sbom && bin/hub attest
+cd hub
 ```
 
+Create and activate a Python virtual environment:
+
+```bash
+python -m venv venv
+source venv/bin/activate
+```
+
+Install the required Python dependencies:
+
+```bash
+pip install -r requirements.txt
+```
+
+All commands below should be executed from the `hub/` directory with the virtual environment activated.
+
+## Usage
+
+Run commands from the BioChef Hub project directory:
+
+```bash
+python hub.py --help
+```
+
+To see the available arguments for a specific command:
+
+```bash
+python hub.py <command> --help
+```
+
+### Recipe validation
+
+Validate one or more tool recipes:
+
+```bash
+python hub.py validate path/to/recipe.yaml
+```
+
+Multiple recipes can be validated in a single invocation:
+
+```bash
+python hub.py validate recipes/*.yaml
+```
+
+Successful validation records the validated recipe paths in `.build`, which are subsequently used by the build command.
+
+### Building tools
+
+Build all recipes validated in the previous step:
+
+```bash
+python hub.py build
+```
+
+Build artifacts are generated in the `build/` and `registry/` directories.
+
+### Testing tools
+
+Run the automated tests for the generated tool bundles:
+
+```bash
+python hub.py test
+```
+
+A random seed is generated by default for parameter generation. To make test runs reproducible, specify a seed:
+
+```bash
+python hub.py test --seed 3986
+```
+
+### Software bills of materials
+
+Generate SBOMs for the tool bundles:
+
+```bash
+python hub.py sbom
+```
+
+Specify a different registry directory if needed:
+
+```bash
+python hub.py sbom --registry-dir path/to/registry
+```
+
+Check the generated SBOMs:
+
+```bash
+python hub.py sbom-check
+```
+
+To limit the number of reported issues:
+
+```bash
+python hub.py sbom-check --max-issues 10
+```
+
+### Publishing artifacts
+
+Publish the generated tool bundles to an OCI-compatible registry:
+
+```bash
+python hub.py publish --registry <registry-url>
+```
+
+The package prefix can be customized:
+
+```bash
+python hub.py publish \
+    --registry <registry-url> \
+    --package-prefix <package-prefix>
+```
+
+### Signing and verification
+
+Verify published artifact signatures and attestations:
+
+```bash
+python hub.py verify-attestations \
+    --policy path/to/signing-policy.json \
+    --expected-hub-commit <commit>
+```
+
+Sign and generate attestations for published artifacts:
+
+```bash
+python hub.py sign-attest \
+    --policy path/to/signing-policy.json \
+    --expected-hub-commit <commit>
+```
+
+Both commands accept additional options for selecting artifacts, configuring Cosign, and specifying report paths. Use `--help` for details.
+
+### Catalog publication
+
+Generate, sign, and publish a verified catalog:
+
+```bash
+python hub.py publish-catalog \
+    --registry <registry-url> \
+    --policy path/to/signing-policy.json \
+    --slsa-verification-report path/to/slsa-verification-report.json
+```
+
+Additional options allow configuring the catalog version, publication channel, sequence number, and signing key.
+
+### Registry monitoring
+
+Check the status and integrity of a published registry:
+
+```bash
+python hub.py monitor-registry \
+    --registry <registry-url> \
+    --policy path/to/signing-policy.json \
+    --catalog-public-jwk path/to/catalog-public.jwk
+```
+
+The command checks the published catalog, packages, tags, signatures, and configured network constraints. A JSON report can be generated using `--report`.
+
+### Execution benchmarks
+
+Execution benchmarks are defined through YAML configuration files, which specify the tool, input datasets, execution environments, and benchmark parameters. A configuration template can be generated for any supported tool using:
+
+```bash
+python hub.py benchmark execution-times template \
+    --tool <tool-name>
+```
+
+The generated configuration can then be edited to specify the datasets and benchmark settings. Run the benchmarks using:
+
+```bash
+python hub.py benchmark execution-times run \
+    --config benchmark.yaml \
+    --output benchmark-results.csv
+```
+
+Example configurations for `seqtk` and `fastp` are available in `benchmarks/examples/`, together with the scripts and input data used in the experiments. The directory includes `fetch_datasets.py` to download the source datasets and generate the input files, as well as plotting scripts in `plot/` to visualize the benchmark results.
+
+By default, browsers run in headless mode. To disable headless execution:
+
+```bash
+python hub.py benchmark execution-times run \
+    --config benchmark.yaml \
+    --no-headless
+```
+
+The registry URL can be specified using `--registry-url`:
+
+```bash
+python hub.py benchmark execution-times run \
+    --config benchmark.yaml \
+    --registry-url <registry-url>
+```
+
+### Cross-build output comparison
+
+Compare the outputs of WebAssembly and native builds:
+
+```bash
+python hub.py benchmark compare-outputs \
+    --registry-url <registry-url>
+```
+
+The registry URL defaults to `https://registry.biochef.app`. To make parameter generation reproducible, specify a seed:
+
+```bash
+python hub.py benchmark compare-outputs \
+    --registry-url <registry-url> \
+    --seed 3986
+```
+
+The comparison reports are saved in the `reports/` directory.
 
 ## Contributing
 
