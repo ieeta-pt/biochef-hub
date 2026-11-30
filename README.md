@@ -29,6 +29,16 @@ pip install -r requirements.txt
 
 All commands below should be executed from the `hub/` directory with the virtual environment activated.
 
+Some commands also need tools outside Python:
+
+- Docker, for recipes built with the biowasm strategy
+- The compilers and build tools a recipe's native build lists in `buildTools`
+- [emsdk](https://emscripten.org/docs/getting_started/downloads.html), to build the WebAssembly builds; `build` installs and activates the Emscripten version each recipe asks for
+- Node.js, to test the WebAssembly builds
+- [Cosign](https://docs.sigstore.dev/cosign/system_config/installation/), to sign and verify artifacts
+
+The benchmarks have their own requirements; see [hub/benchmarks/README.md](hub/benchmarks/README.md).
+
 ## Usage
 
 Run commands from the BioChef Hub project directory:
@@ -215,7 +225,7 @@ python hub.py benchmark compare-outputs \
     --registry-url <registry-url>
 ```
 
-The registry URL defaults to `https://registry.biochef.app`. To make parameter generation reproducible, specify a seed:
+The registry URL defaults to `registry.biochef.app`. The comparison reads the verified catalogue and pulls each operation by its digest; see [hub/benchmarks/README.md](hub/benchmarks/README.md). To make parameter generation reproducible, specify a seed:
 
 ```bash
 python hub.py benchmark compare-outputs \

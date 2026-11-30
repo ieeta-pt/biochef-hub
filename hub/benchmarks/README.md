@@ -5,14 +5,22 @@ This directory contains the benchmark configurations, scripts, and datasets used
 There are two ways to reproduce the experiments:
 
 1. Use the official BioChef registry (`registry.biochef.app`), which provides the currently published tool builds.
-2. Use a local registry populated with the exact tool bundles used in the paper, available in the [Zenodo archive](https://doi.org/10.5281/zenodo.24686846), under `hub/tool-bundle/`.
+2. Use a local registry populated with the exact tool bundles used in the paper, available in the [Zenodo archive](https://doi.org/10.5281/zenodo.24686846), under `hub/tool-bundles/`.
 
 ## Requirements
 
-- Python 3 and the dependencies listed in `hub/requirements.txt`
+- Python 3 and the dependencies listed in `hub/benchmarks/requirements.txt` (it includes `hub/requirements.txt`):
+
+  ```bash
+  pip install -r benchmarks/requirements.txt
+  ```
+
+- Node.js, which runs the WebAssembly builds outside the browser
 - Firefox
 - Google Chrome
-- Docker
+- Docker, for the local registry
+- `curl` and the NCBI [`datasets`](https://www.ncbi.nlm.nih.gov/datasets/docs/v2/download-and-install/) command-line tool, to fetch the datasets
+- Linux on x86-64, to run the native builds, which are Linux x86-64 binaries
 
 ## Datasets
 
@@ -51,13 +59,15 @@ Compare the outputs of the WebAssembly and native builds:
 python hub.py benchmark compare-outputs
 ```
 
+The comparison reads the verified catalogue, `biochef-plugins-index:latest`, and pulls every operation it lists by its manifest digest into `tool-bundles/`. It records where the bundles came from in `tool-bundles/source.json`. A later run reuses that directory only if it came from the same registry; otherwise it stops, and the directory has to be removed first.
+
 The benchmark results are saved in the specified CSV files, and the cross-build comparison reports are saved in the `reports/` directory.
 
 ## Reproducing the experiments with the archived tool bundles
 
 To reproduce the experiments using the exact tool versions evaluated in the paper, download the [Zenodo archive](https://doi.org/10.5281/zenodo.24686846).
 
-The tool bundles are located in `hub/tool-bundle/`. These are the versions used for the experiments and should be used instead of retrieving the latest builds from the official registry.
+The tool bundles are located in `hub/tool-bundles/` in the archive. Extract the archive outside this repository, so that its `tool-bundles/` is not mistaken for the one `compare-outputs` downloads. These are the versions used for the experiments and should be used instead of retrieving the latest builds from the official registry.
 
 ### Start a local registry
 
@@ -66,12 +76,12 @@ From the `hub/` directory, start a local Docker Registry:
 ```bash
 docker run -d \
     --name biochef-registry \
-    -p 5000:5000 \
+    -p 127.0.0.1:5000:5000 \
     -v "$(pwd)/registry-config.yml:/etc/docker/registry/config.yml:ro" \
     registry:2
 ```
 
-The registry configuration enables cross-origin requests from the BioChef benchmark page. Ensure that the allowed origin in `registry-config.yml` matches the address from which the benchmark page is served.
+`registry-config.yml` allows cross-origin requests from any origin (`Access-Control-Allow-Origin: *`), so that the benchmark page can read the registry. It is meant only for this local registry, which the command above binds to the loopback address; do not use it for a registry reachable from other machines.
 
 ### Publish the archived tool bundles
 
@@ -80,14 +90,14 @@ Publish the archived bundles to the local registry and generate its index:
 ```bash
 python hub.py publish \
     --registry localhost:5000 \
-    --registry-dir tool-bundle
+    --registry-dir /path/to/archive/hub/tool-bundles
 
 python publish-local-index.py \
     --registry localhost:5000 \
-    --registry-dir tool-bundle
+    --registry-dir /path/to/archive/hub/tool-bundles
 ```
 
-Adjust `--registry-dir` if the archive has been extracted to a different location.
+Replace `/path/to/archive` with the directory where the archive was extracted. The local index has no signature and no digests, so on a loopback registry `compare-outputs` reads it instead of the verified catalogue and pulls each operation by its `latest` tag.
 
 ### Run the benchmarks and comparison
 
@@ -95,15 +105,15 @@ Adjust `--registry-dir` if the archive has been extracted to a different locatio
 python hub.py benchmark execution-times run \
     --config benchmarks/examples/seqtk.yaml \
     --output seqtk.csv \
-    --registry localhost:5000
+    --registry-url localhost:5000
 
 python hub.py benchmark execution-times run \
     --config benchmarks/examples/fastp.yaml \
     --output fastp.csv \
-    --registry localhost:5000
+    --registry-url localhost:5000
 
 python hub.py benchmark compare-outputs \
-    --registry localhost:5000 \
+    --registry-url localhost:5000 \
     --seed 3986
 ```
 
