@@ -250,9 +250,13 @@ def benchmark_template_cmd(args):
     )
 
 def compare_outputs_cmd(args):
-    from benchmarks.compare_outputs import compare_outputs
+    from benchmarks.compare_outputs import BundleSourceError, compare_outputs
 
-    failed_tests, mismatched = compare_outputs(args.registry_url, seed=args.seed)
+    try:
+        failed_tests, mismatched = compare_outputs(args.registry_url, seed=args.seed)
+    except BundleSourceError as err:
+        print(f"[Error] {err}")
+        raise SystemExit(1)
     
     if len(failed_tests) > 0:
         print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
