@@ -1,0 +1,45 @@
+tool: fastp.se.qc
+runs: 5
+warmup: 2
+
+substrates:
+  - native
+  - browser_firefox
+  - browser_chrome
+
+scenarios:
+  - name: 1MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_0001MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture
+
+  - name: 10MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_0010MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture
+
+  - name: 100MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_0100MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture
+
+  - name: 1000MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_1000MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture
+
+  - name: 2000MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_2000MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture
+
+  - name: 3000MB-capture
+    files:
+      - benchmarks/examples/files/fastq/reads_3000MB.fastq
+    command: "-w 1 -i {files[0]} -o output.fastq"
+    stdout_mode: capture

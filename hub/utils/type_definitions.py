@@ -46,16 +46,7 @@ TYPE_DEFINITIONS = [
         "input": True,
         "output": True,
         # Four aligned taxa with informative shared substitutions for tree tools.
-        "example": (
-            '>seq1_human\n'
-            'TTGATCCTTAATTGCGGCTTCGATTACTAAAAAACAGGGACAGCATCAACCAAACTGCTTACATTACTGTCGGCGCAACAGCGCGGAAACCGGTTGTTAA\n'
-            '>seq2_cat\n'
-            'TTGACCCTTAACTGCGGCTTCAATTACTAATAAACAGGGAAAGCATTACCCAAACTGCTTACATTACTGTCGGCGCAACAGCGCCGCAACCGATTGTTAA\n'
-            '>seq3_mouse\n'
-            'CTGACGTTTAAATGCGGCTGGAATTATTCAAAAACTGGTGAAGCATTTCCCAAGTTGCTTCCATTACAGTCTGCGGAACAGCGTCGAGAGCGATCGTAAA\n'
-            '>seq4_dog\n'
-            'CTGACGTCGAAATGCGGCTAGTATGATTAAAGAACTGGTAAAGCATTACCCAAATTGCTTCCATTACAGTCTGCGGAACAGCGTCGAAATCGATCGTAAA'
-        ),
+        "example_file": "example.mfasta",
     },
     {
         "id": "EFA",
@@ -501,7 +492,8 @@ def get_example_inputs():
         if "example" in type_def:
             examples[type_def["id"]] = type_def["example"]
         elif "example_file" in type_def:
-            examples[type_def["id"]] = (EXAMPLES_DIR / type_def["example_file"]).read_bytes()
+            path = EXAMPLES_DIR / type_def["example_file"]
+            examples[type_def["id"]] = (path.read_bytes() if is_binary_type(type_def["id"]) else path.read_text(encoding="utf-8"))
     return examples
 
 
