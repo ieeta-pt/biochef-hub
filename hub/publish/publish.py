@@ -21,12 +21,20 @@ class RegistryFile:
         return f"{self.path}:{self.media_type}"
 
 
-def get_oras_client(registry_url):
+def get_oras_client(registry_url, login=True):
+    """Returns an ORAS client for the registry.
+
+    A loopback registry is used without credentials. Any other registry needs
+    them to publish; pass login=False to pull from a public registry without
+    logging in.
+    """
     parsed_registry = urlparse(
         registry_url if "://" in registry_url else f"//{registry_url}"
     )
     if parsed_registry.hostname in {"localhost", "127.0.0.1"}:
         client = oras.client.OrasClient(hostname=registry_url, insecure=True)
+    elif not login:
+        client = oras.client.OrasClient(hostname=registry_url)
     else:
         load_dotenv()
         username = os.getenv("REGISTRY_USERNAME")
