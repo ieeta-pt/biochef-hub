@@ -10,11 +10,14 @@ import tarfile
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from catalog.generate import (
     CATALOG_MEDIA_TYPE,
@@ -24,6 +27,14 @@ from catalog.generate import (
     _signature_document,
 )
 from mirror.mirror import OCI_INDEX_MEDIA_TYPE, MirrorError, evidence_tag, mirror
+from sitelist.sitelist import (
+    SIGNATURE_FILE,
+    SITE_LIST_FILE,
+    SITE_LIST_MEDIA_TYPE,
+    SITE_LIST_REPOSITORY,
+    SITE_LIST_SIGNATURE_MEDIA_TYPE,
+    sign,
+)
 
 
 PREFIX = "biochef-plugins-"
@@ -103,9 +114,9 @@ class FakeRegistry:
             for part in document.get("manifests", []):
                 if (repository, part["digest"]) not in self.manifests:
                     return request.answer(400)
-            self.put(repository, reference, body, request.headers["Content-Type"])
+            digest = self.put(repository, reference, body, request.headers["Content-Type"])
             self.writes.append((repository, reference))
-            return request.answer(201)
+            return request.answer(201, Docker_Content_Digest=digest)
         if kind == "blobs":
             data = self.blobs.get((repository, reference))
             return request.answer(200, data) if data is not None else request.answer(404)
@@ -301,6 +312,64 @@ class MirrorTest(unittest.TestCase):
         (self.folder / "other.tar").write_bytes(b"not a tar")
         with self.assertRaisesRegex(MirrorError, "not a tar written by this command"):
             self.copy(str(self.folder / "other.tar"), self.target.address)
+
+    def list_sites(self, registry, days_ago=0, key=None):
+        """A signed list of no nodes, which is enough here, and its version."""
+        key = key or self.site_list_key
+        raw, signature = sign([], key, now=datetime.now(timezone.utc) - timedelta(days=days_ago))
+        version = str(json.loads(raw)["version"])
+        registry.artifact(SITE_LIST_REPOSITORY, [version, "latest"], [
+            (raw, SITE_LIST_MEDIA_TYPE, SITE_LIST_FILE),
+            (signature.encode(), SITE_LIST_SIGNATURE_MEDIA_TYPE, SIGNATURE_FILE)])
+        return int(version)
+
+    @property
+    def site_list_key(self):
+        if not hasattr(self, "_site_list_key"):
+            self._site_list_key = Ed25519PrivateKey.generate()
+            (self.folder / "site-list.pem").write_bytes(self._site_list_key.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        return self._site_list_key
+
+    def copy_with_list(self, source, target):
+        return mirror(source, target, self.folder / "catalog.jwk", workers=4,
+                      site_list_key_path=self.folder / "site-list.pem")
+
+    def test_the_site_list_is_copied_when_its_key_is_given(self):
+        version = self.list_sites(self.source)
+        tar = str(self.folder / "tools.tar")
+        self.assertEqual(self.copy_with_list(self.source.address, tar).site_list, version)
+        self.copy_with_list(tar, self.target.address)
+        self.assert_same(self.target)
+        self.target.writes.clear()
+        self.copy_with_list(tar, self.target.address)
+        self.assertEqual(self.target.writes, [])
+
+    def test_without_its_key_the_site_list_stays_where_it_is(self):
+        self.list_sites(self.source)
+        self.assertIsNone(self.copy(self.source.address, self.target.address).site_list)
+        self.assertNotIn((SITE_LIST_REPOSITORY, "latest"), self.target.tags)
+
+    def test_a_site_list_nobody_would_take_stops_the_copy_before_it_starts(self):
+        self.site_list_key
+        for prepare, message in (
+            (lambda: None, "has no site list"),
+            (lambda: self.list_sites(self.source, key=Ed25519PrivateKey.generate()), "not signed with this key"),
+            (lambda: self.list_sites(self.source, days_ago=31), "expired at"),
+            (lambda: (self.list_sites(self.source, days_ago=2), self.list_sites(self.target, days_ago=1)),
+             "already has a newer site list"),
+        ):
+            with self.subTest(message):
+                prepare()
+                with self.assertRaisesRegex(MirrorError, message):
+                    self.copy_with_list(self.source.address, self.target.address)
+                self.assertEqual(self.target.writes, [])
+
+    def test_an_expired_list_at_the_target_is_replaced(self):
+        self.list_sites(self.target, days_ago=40)
+        version = self.list_sites(self.source)
+        self.assertEqual(self.copy_with_list(self.source.address, self.target.address).site_list, version)
+        self.assertEqual(self.target.tags[SITE_LIST_REPOSITORY, "latest"], self.source.tags[SITE_LIST_REPOSITORY, "latest"])
 
     def test_an_empty_source_is_refused(self):
         with self.assertRaisesRegex(MirrorError, "has no catalog"):

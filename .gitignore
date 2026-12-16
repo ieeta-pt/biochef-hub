@@ -221,3 +221,5 @@ registry
 biowasm
 reports
 tool-bundles
+# Private keys never belong here.
+*.pem
