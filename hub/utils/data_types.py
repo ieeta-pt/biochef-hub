@@ -558,45 +558,30 @@ def validate_newick(content):
     return trees > 0 and depth == 0 and not seen_node
 
 ALL_TYPES = [
-    # Sequence formats
     {'type': 'FASTA', 'validator': validate_fasta},
     {'type': 'Multi-FASTA', 'validator': validate_multi_fasta},
     {'type': 'EFA', 'validator': validate_efa},
     {'type': 'FASTQ', 'validator': validate_fastq},
     {'type': 'PackagedFASTQ', 'validator': validate_packaged_fastq},
-
-    # Alignment and variant formats
     {'type': 'CLUSTAL', 'validator': validate_clustal},
     {'type': 'VCF_HEADER', 'validator': validate_vcf_header},
     {'type': 'GVCF', 'validator': validate_gvcf},
     {'type': 'VCF', 'validator': validate_vcf},
-
-    # Mapping formats
     {'type': 'PAF', 'validator': validate_paf},
+    {'type': 'GAF', 'validator': validate_gaf},
     {'type': 'SAM', 'validator': validate_sam},
-
-    # Annotation formats
     {'type': 'GTF', 'validator': validate_gtf},
     {'type': 'GFF', 'validator': validate_gff},
-
-    # Graph, structured and tree formats
-    {'type': 'GFA', 'validator': validate_gfa},
     {'type': 'RGFA', 'validator': validate_rgfa},
-    {'type': 'GAF', 'validator': validate_gaf},
+    {'type': 'GFA', 'validator': validate_gfa},
     {'type': 'JSON', 'validator': validate_json},
     {'type': 'NEWICK', 'validator': validate_newick},
-
-    # Index and chromosome formats (before BED and SND)
     {'type': 'FAI', 'validator': validate_fai},
     {'type': 'CHROM_SIZES', 'validator': validate_chrom_sizes},
-
-    # Other structured formats
     {'type': 'WIG', 'validator': validate_wig},
     {'type': 'BED', 'validator': validate_bed},
     {'type': 'SND', 'validator': validate_snd},
     {'type': 'SCORING_MATRIX', 'validator': validate_scoring_matrix},
-
-    # Numeric and sequence content formats
     {'type': 'BIN', 'validator': validate_bin},
     {'type': 'NUM', 'validator': validate_num},
     {'type': 'DNA', 'validator': validate_dna},
