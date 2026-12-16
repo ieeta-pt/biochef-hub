@@ -414,6 +414,35 @@ def validate_snd(content):
                 return False
     return width is not None
 
+def validate_scoring_matrix(content):
+    # NCBI/BLAST substitution matrix: '#' comments, a header of residue
+    # letters, then one row per letter with that letter and an integer
+    # score for every column (NUC.4.2 has more rows than columns)
+    if not content or not content.strip():
+        return False
+    columns = None
+    rows = []
+    for line in content.strip().split('\n'):
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        fields = line.split()
+        if columns is None:
+            if not all(re.fullmatch(r'[A-Za-z*]', f) for f in fields):
+                return False
+            if len(set(fields)) != len(fields):
+                return False
+            columns = fields
+            continue
+        if len(fields) != len(columns) + 1:
+            return False
+        if not re.fullmatch(r'[A-Za-z*]', fields[0]) or fields[0] in rows:
+            return False
+        if not all(re.fullmatch(r'[+-]?\d+', f) for f in fields[1:]):
+            return False
+        rows.append(fields[0])
+    return bool(rows)
+
 def validate_json(content):
     if not content or not content.strip():
         return False
@@ -529,41 +558,55 @@ def validate_newick(content):
     return trees > 0 and depth == 0 and not seen_node
 
 ALL_TYPES = [
-    # Narrower formats first: detection takes the first type that matches,
-    # and the generic ones (BED, SND, NUM, LIST, TEXT) match much else
+    # Sequence formats
     {'type': 'FASTA', 'validator': validate_fasta},
     {'type': 'Multi-FASTA', 'validator': validate_multi_fasta},
     {'type': 'EFA', 'validator': validate_efa},
     {'type': 'FASTQ', 'validator': validate_fastq},
     {'type': 'PackagedFASTQ', 'validator': validate_packaged_fastq},
+
+    # Alignment and variant formats
     {'type': 'CLUSTAL', 'validator': validate_clustal},
     {'type': 'VCF_HEADER', 'validator': validate_vcf_header},
     {'type': 'GVCF', 'validator': validate_gvcf},
     {'type': 'VCF', 'validator': validate_vcf},
+
+    # Mapping formats
     {'type': 'PAF', 'validator': validate_paf},
-    {'type': 'GAF', 'validator': validate_gaf},
     {'type': 'SAM', 'validator': validate_sam},
+
+    # Annotation formats
     {'type': 'GTF', 'validator': validate_gtf},
     {'type': 'GFF', 'validator': validate_gff},
-    {'type': 'RGFA', 'validator': validate_rgfa},
+
+    # Graph, structured and tree formats
     {'type': 'GFA', 'validator': validate_gfa},
-    {'type': 'WIG', 'validator': validate_wig},
+    {'type': 'RGFA', 'validator': validate_rgfa},
+    {'type': 'GAF', 'validator': validate_gaf},
     {'type': 'JSON', 'validator': validate_json},
     {'type': 'NEWICK', 'validator': validate_newick},
+
+    # Index and chromosome formats (before BED and SND)
     {'type': 'FAI', 'validator': validate_fai},
     {'type': 'CHROM_SIZES', 'validator': validate_chrom_sizes},
+
+    # Other structured formats
+    {'type': 'WIG', 'validator': validate_wig},
     {'type': 'BED', 'validator': validate_bed},
     {'type': 'SND', 'validator': validate_snd},
+    {'type': 'SCORING_MATRIX', 'validator': validate_scoring_matrix},
+
+    # Numeric and sequence content formats
     {'type': 'BIN', 'validator': validate_bin},
     {'type': 'NUM', 'validator': validate_num},
     {'type': 'DNA', 'validator': validate_dna},
     {'type': 'RNA', 'validator': validate_rna},
     {'type': 'AminoAcids', 'validator': validate_amino_acids},
-    {'type': 'LIST', 'validator': validate_list},
-    # A list of names looks like much plain text, so it is only chosen where a
-    # list of samples is expected
+
+    # Generic formats
+    {'type': 'LIST', 'validator': validate_list}, 
     {'type': 'SAMPLE_LIST', 'validator': validate_sample_list, 'only_when_expected': True},
-    {'type': 'TEXT', 'validator': lambda x: True},  # Default fallback
+    {'type': 'TEXT', 'validator': lambda x: True},
 ]
 
 def detect_data_type(data, expected=[]):

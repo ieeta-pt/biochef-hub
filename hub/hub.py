@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import sys
+import shlex
 
 BUILD_FILE = ".build" # file containing the validation results
 BUILD_DIR = "build" # directory where the builders should output the results
@@ -71,13 +72,13 @@ def test_cmd(args):
     else:
         print("Type definition example validation successful")
 
-    failed_tests = test_tools(REGISTRY_DIR)
+    failed_tests, mismatched = test_tools(REGISTRY_DIR, seed=args.seed)
     
     if len(failed_tests) > 0:
         # Exits non-zero so the failure reaches CI. Without this the result was
         # printed and the command still succeeded, so a failing tool could not
         # stop anything.
-        print(f"The following tools failed the tests: {failed_tests}")
+        print(f"The following operations failed the tests: {failed_tests}")
         raise SystemExit(1)
 
     print("All tests passed")
@@ -193,9 +194,77 @@ def publish_catalog_cmd(args):
     print(f"  digest: {summary.digest_reference}")
     print(f"  {args.channel}: {summary.latest_digest_reference}")
 
-def index_cmd(args):
-    #TODO
-    pass
+def monitor_registry_cmd(args):
+    from monitor.registry import check_registry
+
+    report = check_registry(
+        registry_url=args.registry,
+        package_prefix=args.package_prefix,
+        policy_path=args.policy,
+        public_jwk_path=args.catalog_public_jwk,
+        channel=args.channel,
+        closed_ports=[int(port) for port in args.closed_ports.split(",") if port.strip()],
+        cosign_bin=args.cosign,
+    )
+    if args.report:
+        with open(args.report, "w") as f:
+            json.dump(report.as_dict(), f, indent=2)
+            f.write("\n")
+    print(
+        f"Registry check complete: catalog={report.catalog_version} "
+        f"sequence={report.catalog_sequence} packages={report.packages} "
+        f"tags={report.tags_checked} signatures={report.signatures_checked} "
+        f"failures={len(report.issues)}"
+    )
+    for issue in report.issues[:args.max_issues]:
+        print(f"  [FAIL] {issue.subject} {issue.code}: {issue.message}")
+    remaining = len(report.issues) - args.max_issues
+    if remaining > 0:
+        print(f"  ... {remaining} additional issues not shown")
+    if report.failed:
+        sys.exit(1)
+
+def benchmark_execution_times_cmd(args):
+    from benchmarks.execution_times import benchmark_execution_times
+    import yaml
+
+    with open(args.config) as f:
+        benchmark_config = yaml.safe_load(f)
+
+    results = benchmark_execution_times(
+        benchmark_config=benchmark_config,
+        output=args.output,
+        registry_url=args.registry_url,
+        headless=args.headless,
+    )
+
+    print(f"Benchmark complete: {len(results)} measurements")
+
+def benchmark_template_cmd(args):
+    from benchmarks.templates import generate_execution_times_template
+
+    generate_execution_times_template(
+        tool_repo=args.tool,
+        registry_url=args.registry_url,
+        output=args.output,
+    )
+
+def compare_outputs_cmd(args):
+    from benchmarks.compare_outputs import BundleSourceError, compare_outputs
+
+    try:
+        failed_tests, mismatched = compare_outputs(args.registry_url, seed=args.seed)
+    except BundleSourceError as err:
+        print(f"[Error] {err}")
+        raise SystemExit(1)
+    
+    if len(failed_tests) > 0:
+        print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
+
+    if len(mismatched) > 0:
+        print(f"\nThe following {len(mismatched)} operations had mismatched outputs: {mismatched}")
+    else:
+        print("\nAll tools had matching outputs")
 
 def main():
     parser = argparse.ArgumentParser()
@@ -209,6 +278,7 @@ def main():
     build_parser.set_defaults(func=build_cmd)
 
     test_parser = subparsers.add_parser("test")
+    test_parser.add_argument("--seed", type=int, default=None, help="Random seed to be used for tests")
     test_parser.set_defaults(func=test_cmd)
 
     sbom_parser = subparsers.add_parser("sbom")
@@ -263,8 +333,44 @@ def main():
     catalog_parser.add_argument("--private-jwk", help="Path to EC P-256 private JWK. Defaults to BIOCHEF_CATALOG_SIGNING_PRIVATE_JWK")
     catalog_parser.set_defaults(func=publish_catalog_cmd)
 
-    index_parser = subparsers.add_parser("index")
-    index_parser.set_defaults(func=index_cmd)
+    monitor_parser = subparsers.add_parser("monitor-registry")
+    monitor_parser.add_argument("--registry", required=True, help="Registry host to check, e.g. registry.biochef.app")
+    monitor_parser.add_argument("--package-prefix", default="biochef-plugins-", help="OCI package name prefix")
+    monitor_parser.add_argument("--policy", required=True, help="Signing verification policy JSON the catalog was published under")
+    monitor_parser.add_argument("--catalog-public-jwk", required=True, help="Path to the catalog's EC P-256 public JWK")
+    monitor_parser.add_argument("--channel", default="latest", help="Catalog channel tag to check")
+    monitor_parser.add_argument("--closed-ports", default="", help="Comma-separated ports that must refuse connections from outside")
+    monitor_parser.add_argument("--cosign", default="cosign", help="Cosign executable to use")
+    monitor_parser.add_argument("--report", help="Write a machine-readable report JSON")
+    monitor_parser.add_argument("--max-issues", type=int, default=50, help="Maximum failures to print")
+    monitor_parser.set_defaults(func=monitor_registry_cmd)
+
+    benchmark_parser = subparsers.add_parser("benchmark")
+    benchmark_subparsers = benchmark_parser.add_subparsers(dest="benchmark_command", required=True)
+    
+    execution_times_parser = benchmark_subparsers.add_parser("execution-times")
+    execution_times_subparsers = execution_times_parser.add_subparsers(
+        dest="execution_times_command",
+        required=True,
+    )
+
+    run_parser = execution_times_subparsers.add_parser("run")
+    run_parser.add_argument("--config", required=True)
+    run_parser.add_argument("--output", default="benchmark-results.csv")
+    run_parser.add_argument("--registry-url", default="registry.biochef.app")
+    run_parser.add_argument( "--headless", action=argparse.BooleanOptionalAction, default=True, help="Run browsers in headless mode",)
+    run_parser.set_defaults(func=benchmark_execution_times_cmd)
+    
+    template_parser = execution_times_subparsers.add_parser("template")
+    template_parser.add_argument("--tool", required=True)
+    template_parser.add_argument("--registry-url", default="registry.biochef.app")
+    template_parser.add_argument("--output", default="benchmark.yaml")
+    template_parser.set_defaults(func=benchmark_template_cmd)
+
+    compare_parser = benchmark_subparsers.add_parser("compare-outputs")
+    compare_parser.add_argument("--registry-url", default="registry.biochef.app", help="OCI registry URL")
+    compare_parser.add_argument("--seed", type=int, default=None, help="Random seed to be used for the comparison tests")
+    compare_parser.set_defaults(func=compare_outputs_cmd)
 
     args = parser.parse_args()
     args.func(args)
