@@ -235,6 +235,7 @@ def mirror_cmd(args):
             package_prefix=args.package_prefix,
             channel=args.channel,
             workers=args.workers,
+            site_list_key_path=args.site_list_public_key,
         )
     except MirrorError as exc:
         print(f"Not mirrored, {args.target} keeps the catalog it had: {exc}", file=sys.stderr)
@@ -243,8 +244,33 @@ def mirror_cmd(args):
         f"Mirrored {summary.version}: packages={summary.packages} "
         f"new manifests={summary.manifests} new blobs={summary.blobs} "
         f"({summary.copied_bytes / 1e6:.1f} MB)"
+        + (f" site list={summary.site_list}" if summary.site_list else "")
     )
     print(f"Agents accept this copy only from a registry they reach as {summary.registry}")
+
+def sitelist_cmd(args):
+    from mirror.mirror import MirrorError
+    from sitelist.sitelist import SiteListError, build, check, publish
+
+    try:
+        if args.sitelist_command == "check":
+            for node in check(args.nodes):
+                print(f"{node.entry['node']}")
+                # As the node's own page shows them, for the reviewer to compare.
+                for fingerprint in (node.signing_fingerprint, node.encryption_fingerprint, node.entry["certificate"]):
+                    print(f"  {fingerprint}")
+                print(f"  member token: {node.entry['member_token']}, datasets: "
+                      f"{', '.join(dataset['id'] for dataset in node.entry['datasets']) or 'none'}")
+            return
+        if args.sitelist_command == "build":
+            document = build(args.nodes, args.output, args.private_key, args.days)
+            print(f"Site list {document['version']}: nodes={len(document['nodes'])} expires={document['expires_at']}")
+            return
+        document, reference = publish(args.directory, args.registry, args.public_key)
+        print(f"Published site list {document['version']}: {reference}")
+    except (SiteListError, MirrorError) as exc:
+        print(exc, file=sys.stderr)
+        sys.exit(1)
 
 def benchmark_execution_times_cmd(args):
     from benchmarks.execution_times import benchmark_execution_times
@@ -373,8 +399,27 @@ def main():
     mirror_parser.add_argument("--catalog-public-jwk", required=True, help="Path to the catalog's EC P-256 public JWK")
     mirror_parser.add_argument("--package-prefix", default="biochef-plugins-", help="OCI package name prefix")
     mirror_parser.add_argument("--channel", default="latest", help="Catalog channel tag to copy")
+    mirror_parser.add_argument("--site-list-public-key", help="Path to the site list's Ed25519 public key, in PEM. With it the site list is copied too")
     mirror_parser.add_argument("--workers", type=int, default=8, help="Tools copied at the same time")
     mirror_parser.set_defaults(func=mirror_cmd)
+
+    sitelist_parser = subparsers.add_parser("sitelist")
+    sitelist_subparsers = sitelist_parser.add_subparsers(dest="sitelist_command", required=True)
+    sitelist_parser.set_defaults(func=sitelist_cmd)
+
+    sitelist_check_parser = sitelist_subparsers.add_parser("check", help="Check the nodes' files and print their fingerprints")
+    sitelist_check_parser.add_argument("nodes", help="Directory with one file per node, as its agent exports it")
+
+    sitelist_build_parser = sitelist_subparsers.add_parser("build", help="Check the nodes' files and write the signed list")
+    sitelist_build_parser.add_argument("nodes", help="Directory with one file per node, as its agent exports it")
+    sitelist_build_parser.add_argument("--output", required=True, help="Directory to write site-list.json and site-list.sig to")
+    sitelist_build_parser.add_argument("--private-key", help="Path to the list's Ed25519 private key, in PEM. Defaults to BIOCHEF_SITE_LIST_SIGNING_PRIVATE_KEY")
+    sitelist_build_parser.add_argument("--days", type=int, default=30, help="Days until the list expires")
+
+    sitelist_publish_parser = sitelist_subparsers.add_parser("publish", help="Push a list that build wrote to a registry")
+    sitelist_publish_parser.add_argument("directory", help="Directory build wrote the list to")
+    sitelist_publish_parser.add_argument("--registry", required=True, help="URL of the registry to publish to")
+    sitelist_publish_parser.add_argument("--public-key", required=True, help="Path to the list's Ed25519 public key, in PEM")
 
     benchmark_parser = subparsers.add_parser("benchmark")
     benchmark_subparsers = benchmark_parser.add_subparsers(dest="benchmark_command", required=True)

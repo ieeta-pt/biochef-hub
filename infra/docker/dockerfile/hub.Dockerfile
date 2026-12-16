@@ -1,5 +1,5 @@
 # hub.py, as a container, for the commands that only talk to registries, such as
-# `mirror`. The build context is the repository's root:
+# `mirror` and `sitelist`. The build context is the repository's root:
 #
 #   docker build -f infra/docker/dockerfile/hub.Dockerfile -t biochef-hub .
 #   docker run --rm biochef-hub mirror --help
