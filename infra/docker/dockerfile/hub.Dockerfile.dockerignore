@@ -1,0 +1,12 @@
+# Only the code of hub.py goes in.
+*
+!hub
+**/.env
+**/__pycache__
+**/*.pyc
+hub/benchmarks/examples
+hub/build
+hub/registry
+hub/reports
+hub/tool-bundles
+hub/tests

@@ -224,6 +224,28 @@ def monitor_registry_cmd(args):
     if report.failed:
         sys.exit(1)
 
+def mirror_cmd(args):
+    from mirror.mirror import MirrorError, mirror
+
+    try:
+        summary = mirror(
+            source_address=args.source,
+            target_address=args.target,
+            public_jwk_path=args.catalog_public_jwk,
+            package_prefix=args.package_prefix,
+            channel=args.channel,
+            workers=args.workers,
+        )
+    except MirrorError as exc:
+        print(f"Not mirrored, {args.target} keeps the catalog it had: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(
+        f"Mirrored {summary.version}: packages={summary.packages} "
+        f"new manifests={summary.manifests} new blobs={summary.blobs} "
+        f"({summary.copied_bytes / 1e6:.1f} MB)"
+    )
+    print(f"Agents accept this copy only from a registry they reach as {summary.registry}")
+
 def benchmark_execution_times_cmd(args):
     from benchmarks.execution_times import benchmark_execution_times
     import yaml
@@ -344,6 +366,15 @@ def main():
     monitor_parser.add_argument("--report", help="Write a machine-readable report JSON")
     monitor_parser.add_argument("--max-issues", type=int, default=50, help="Maximum failures to print")
     monitor_parser.set_defaults(func=monitor_registry_cmd)
+
+    mirror_parser = subparsers.add_parser("mirror")
+    mirror_parser.add_argument("--from", dest="source", required=True, help="Registry to read (registry.biochef.app, http://silo-registry:5000), or a .tar file this command wrote")
+    mirror_parser.add_argument("--to", dest="target", required=True, help="Registry or .tar file to write")
+    mirror_parser.add_argument("--catalog-public-jwk", required=True, help="Path to the catalog's EC P-256 public JWK")
+    mirror_parser.add_argument("--package-prefix", default="biochef-plugins-", help="OCI package name prefix")
+    mirror_parser.add_argument("--channel", default="latest", help="Catalog channel tag to copy")
+    mirror_parser.add_argument("--workers", type=int, default=8, help="Tools copied at the same time")
+    mirror_parser.set_defaults(func=mirror_cmd)
 
     benchmark_parser = subparsers.add_parser("benchmark")
     benchmark_subparsers = benchmark_parser.add_subparsers(dest="benchmark_command", required=True)
