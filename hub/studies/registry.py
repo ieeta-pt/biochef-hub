@@ -446,7 +446,8 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
 def pending_for(session: Session, node: str, now: datetime) -> dict:
     """What the coordinator passes on to one node: versions and workflows it has not
     decided, and the acceptances that name it."""
-    decided = {row.subject_hash for row in session.scalars(
+    # By study: one workflow can be in several studies, each decided on its own.
+    decided = {(row.study_id, row.subject_hash) for row in session.scalars(
         select(db.Decision).where(db.Decision.node == node)).all()}
     approved_up_to: dict[str, int] = {}
     for row in session.execute(select(db.Decision.study_id, func.max(db.Version.version))
@@ -464,7 +465,7 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
         if _ended(study, now):
             continue
         live.add((version.study_id, version.version))
-        if version.digest in decided:
+        if (version.study_id, version.digest) in decided:
             continue
         # Once a node approves a version, older ones it never decided leave its list.
         if version.version < approved_up_to.get(version.study_id, 0):
@@ -473,7 +474,7 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
                         "version": version.version, "digest": version.digest})
     for row in session.scalars(select(db.Workflow).where(db.Workflow.withdrawn.is_(False))
                                .order_by(db.Workflow.stored_at)).all():
-        if (row.study_id, row.study_version) in live and row.digest not in decided:
+        if (row.study_id, row.study_version) in live and (row.study_id, row.digest) not in decided:
             pending.append({"kind": "workflow", "study_id": row.study_id,
                             "version": row.study_version, "digest": row.digest})
     acceptances = []
@@ -540,14 +541,13 @@ def store_decision(session: Session, raw: dict, node_key, now: datetime) -> None
             raise RegistryError(404, "no version with this digest names the node")
         study_id = row.study_id
     else:
-        study_id = None
-        for row in session.scalars(select(db.Workflow).where(
-                db.Workflow.digest == decision.subject_hash)).all():
-            if session.get(db.VersionNode,
-                           (row.study_id, row.study_version, decision.node)) is not None:
-                study_id = row.study_id
-        if study_id is None:
+        before = [row for row in session.scalars(select(db.Workflow).where(
+                      db.Workflow.digest == decision.subject_hash).order_by(db.Workflow.stored_at))
+                  if session.get(db.VersionNode,
+                                 (row.study_id, row.study_version, decision.node)) is not None]
+        if not before:
             raise RegistryError(404, "no workflow with this digest is before the node")
+        study_id = _workflow_study(session, decision, before)
     stored = _stored(raw["decision"])
     held = session.get(db.Decision, (decision.node, approval.decision_id))
     if held is not None:
@@ -559,6 +559,22 @@ def store_decision(session: Session, raw: dict, node_key, now: datetime) -> None
         subject_type=decision.subject_type, subject_hash=decision.subject_hash,
         action=decision.action, reason=decision.reason, document=stored,
         signature=approval.signature, at=_time(decision.at), stored_at=now))
+
+
+def _workflow_study(session: Session, decision, before: list[db.Workflow]) -> str:
+    """The study a node's decision on a workflow is about. The node names the workflow by
+    its digest and by its own id for it, not by study, and one workflow can be in several
+    studies: a decision under an id the node used before goes to the same study, and one
+    under a new id to the oldest study the node has not decided it for."""
+    earlier = session.scalars(select(db.Decision).where(
+        db.Decision.node == decision.node, db.Decision.subject_type == "workflow_version",
+        db.Decision.subject_hash == decision.subject_hash)).all()
+    for row in earlier:
+        if _loaded(row.document)["subject_id"] == decision.subject_id:
+            return row.study_id
+    decided = {row.study_id for row in earlier}
+    return next((row.study_id for row in before if row.study_id not in decided),
+                before[-1].study_id)
 
 
 def statement(session: Session, study_id: str, key, minutes: int, now: datetime) -> dict:

@@ -587,6 +587,41 @@ class StudiesTest(unittest.TestCase):
         self.assertTrue(documents.ed25519_valid(self.a.signing.public_key(), kept["decision"],
                                                 kept["signature"]))
 
+    def test_one_workflow_in_two_studies_is_decided_for_each(self):
+        def workflows(study_id):
+            view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+            return [n["state"] for n in view["workflows"][0]["nodes"]]
+
+        def pending():
+            return [(p["study_id"], p["kind"]) for p in self.internal.get(
+                INTERNAL + "/nodes/silo-a/pending").json()["pending_approvals"]]
+
+        first, _, first_digest = self.study()
+        second = self.call(self.ana, "POST", "/studies", self.draft(goal="Count reads, again"),
+                           201).json()["study_id"]
+        v1 = self.version(second, members=[{"member": "m-01", **self.joined[self.ana]}])
+        second_digest = self.call(self.ana, "POST", f"/studies/{second}/versions", v1,
+                                  201).json()["digest"]
+        for study_id in (first, second):
+            workflow = self.call(self.ana, "POST", f"/studies/{study_id}/workflows",
+                                 {"study_version": 1, "workflow": self.WORKFLOW}, 201).json()["digest"]
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, first_digest))
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(2, second_digest))
+        # The node's own ids for the workflow: 11 in the first study, 12 in the second.
+        approve = self.a.decide(3, workflow, subject="workflow_version")
+        approve["decision"]["subject_id"] = "11"
+        approve["signature"] = b64url(self.a.signing.sign(documents.canonical(approve["decision"])))
+        self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=approve).status_code, 204)
+        self.assertEqual(pending(), [(second, "workflow")])
+        self.assertEqual((workflows(first), workflows(second)), (["approved", "pending"], ["pending", "pending"]))
+        for decision_id, subject_id, action in ((4, "12", "approve"), (5, "11", "withdraw")):
+            body = self.a.decide(decision_id, workflow, subject="workflow_version", action=action)
+            body["decision"]["subject_id"] = subject_id
+            body["signature"] = b64url(self.a.signing.sign(documents.canonical(body["decision"])))
+            self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=body).status_code, 204)
+        self.assertEqual(pending(), [])
+        self.assertEqual((workflows(first), workflows(second)), (["withdrawn", "pending"], ["approved", "pending"]))
+
     def test_with_no_site_list_in_date_no_decision_is_taken(self):
         study_id, v1, digest = self.study()
         self.sites.down = True
