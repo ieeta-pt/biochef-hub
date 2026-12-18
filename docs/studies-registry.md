@@ -1,0 +1,110 @@
+# Studies registry
+
+The studies registry keeps every study for its whole life: the draft, the join requests, the versions, the acceptances, the workflows and the nodes' signed decisions. A study's life is in `docs/studies.md` of [biochef-infra](https://github.com/ieeta-pt/biochef-infra).
+
+Members use it from the editor. The coordinator reads it to pass each node its documents, and passes the nodes' signed decisions back into it. Jobs and results stay with the coordinator. Agents never reach the registry.
+
+Everything in it is signed by a member or a node, and kept exactly as it was signed. The editor reads each node's decision here and checks its signature against the site list itself, so a document the coordinator holds back shows as pending.
+
+## Two APIs, one image
+
+Both run from `infra/docker/dockerfile/studies.Dockerfile` and share one Postgres database.
+
+| Command | Port | Who calls it | Where it runs |
+|---|---|---|---|
+| `python -m studies members` | 8080 | The editor, with the member's LS Login ID token, at `/api/v1` | Behind the central proxy |
+| `python -m studies internal` | 8081 | The coordinator, with its own secret, at `/internal/v1` | On the internal network only |
+
+`internal` brings the database up to date at start (`python -m studies migrate` does it alone). It is the only one that holds the key that signs the latest-version statements. Once an hour it deletes every study past its keep period. Both answer `GET /healthz`. Each one's OpenAPI document is at `/openapi.json`.
+
+## The members' API
+
+Every call carries the member's ID token from the editor's login, checked as the coordinator checks it: against the issuer's published keys, issued to the editor, still valid, with the login nonce, and never an access token. A member is named by `issuer#sub`.
+
+| Route | Who |
+|---|---|
+| `GET /studies` | The studies the member proposed, joined or asked to join |
+| `POST /studies` | Anyone: stores a signed draft and answers the study ID |
+| `GET /studies/{id}/draft` | Anyone logged in while the study is open to join requests, then its members |
+| `POST /studies/{id}/joining` | The proposer: `{"open": false}` closes the study to join requests, `true` opens it |
+| `POST /studies/{id}/join-requests` | Anyone: a join request signed with their own key. A new one from the same person replaces theirs, and the proposer looks again |
+| `GET /studies/{id}/join-requests` | The proposer sees every one, anyone else only their own |
+| `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own. It is deleted |
+| `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
+| `POST /studies/{id}/versions` | The proposer: a version they signed |
+| `POST /studies/{id}/versions/{v}/acceptances` | A member who runs jobs: their signed acceptance and a sealed token for each node it names |
+| `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}` |
+| `POST /studies/{id}/workflows/{digest}/withdraw` | Whoever added it, or the proposer |
+| `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out |
+
+A study someone is not in answers 404, as one that doesn't exist does.
+
+## The coordinator's API
+
+| Route | What |
+|---|---|
+| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances that name it, in the shapes of the agent API's poll |
+| `GET /nodes/{node}/studies/{id}/versions/{v}` | A version that names the node |
+| `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The acceptances, each with only this node's sealed token |
+| `GET /nodes/{node}/studies/{id}/versions/{v}/joining` | The draft and the accepted join requests, for the node's own checks |
+| `GET /nodes/{node}/workflows/{digest}` | A workflow added to a version that names the node |
+| `POST /decisions` | A node's decision as the node sent it: `{decision_id, decision, signature}` |
+| `GET /studies/{id}/statement` | The signed statement of the study's newest version |
+
+Once a node approves a version, older versions it never decided leave its pending list, as the agent marks them superseded.
+
+A decision is kept only if it verifies with the node's signing key in the site list, read from the registry the list is published to and checked with the list's own public key. With no list in date, the answer is 503 and the coordinator tries again.
+
+## Documents
+
+Versions, acceptances, workflows and decisions have the shapes of `models.py` in [biochef-coordinator](https://github.com/ieeta-pt/biochef-coordinator), which agents read. Members sign with ES256 over the document's RFC 8785 form without its `signature`. Nodes sign with Ed25519.
+
+**Draft** (`biochef.study-draft.v1`), signed by the proposer. The study ID is the SHA-256 of its RFC 8785 form, signature included.
+
+```json
+{"schema": "biochef.study-draft.v1", "goal": "…",
+ "nodes": [{"node": "silo-a", "datasets": ["…"]}],
+ "proposer": {"ls_aai_id": "…", "signing_key": {"crv": "P-256", "kty": "EC", "x": "…", "y": "…"},
+              "result_key": "age1…", "binding_token": "…"},
+ "created_at": "2026-12-18T10:00:00Z", "signature": {"alg": "ES256", "sig": "…"}}
+```
+
+**Join request** (`biochef.join-request.v1`), signed with the key it carries. `role` is `runs_jobs` or `receives_results`.
+
+```json
+{"schema": "biochef.join-request.v1", "study_id": "sha256:…", "role": "runs_jobs",
+ "ls_aai_id": "…", "signing_key": {…}, "result_key": "age1…", "binding_token": "…",
+ "at": "2026-12-18T10:05:00Z", "signature": {"alg": "ES256", "sig": "…"}}
+```
+
+**Statement** (`biochef.study-statement.v1`), signed by the registry with Ed25519 over its RFC 8785 form, base64url without padding. It is signed again once half its time has gone.
+
+```json
+{"schema": "biochef.study-statement.v1", "study_id": "sha256:…", "version": 2,
+ "digest": "sha256:…", "signed_at": "2026-12-18T10:00:00Z", "expires_at": "2026-12-18T11:00:00Z"}
+```
+
+## What the registry checks
+
+Nodes check everything again. These checks keep wrong documents out of what the editor shows.
+
+- **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling.
+- **Join requests:** for this study, while it is open; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
+- **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
+- **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
+- **Acceptances:** by the member themselves, signed with the key the version lists for them, for that version's digest, with one sealed token for each node named, and only nodes the version names. A later one replaces an earlier one. None after the study ends.
+- **Decisions:** signed by a node on the site list, about a version or a workflow that names that node. The same `decision_id` with other content is refused.
+
+## Settings
+
+Every variable starts with `STUDIES_`. `.env.example` lists them. Secrets come from files.
+
+## Tests
+
+```bash
+cd hub
+pip install -r requirements.txt -r studies/requirements.txt
+python -m unittest tests.test_studies
+```
+
+They run on SQLite. With `STUDIES_TEST_DATABASE_URL=postgresql+psycopg://…` they run on that Postgres, which must be one for tests only: they empty its `public` schema first.

@@ -1,0 +1,6 @@
+# Only the studies registry and the site list's code go in.
+*
+!hub/studies
+!hub/sitelist
+**/__pycache__
+**/*.pyc

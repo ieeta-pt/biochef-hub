@@ -1,0 +1,738 @@
+"""The studies registry: members' API, the coordinator's API, and the site list it reads.
+
+Run from hub/: python -m unittest tests.test_studies
+STUDIES_TEST_DATABASE_URL runs it on Postgres; SQLite otherwise.
+"""
+
+import base64
+import copy
+import hashlib
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import jwt
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+
+from sitelist.sitelist import build as build_site_list
+from sitelist.sitelist import publish as publish_site_list
+from studies import db, documents, registry
+from studies.__main__ import migrate
+from studies.app import API, INTERNAL, internal_app, members_app
+from studies.config import Settings
+from studies.sites import NoSiteList, SiteList
+from tests import test_mirror
+
+EDITOR = "biochef-editor"
+EDITOR_ORIGIN = "https://biochef.example.org"
+SECRET = "coordinator-secret-for-tests"
+CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def _polymod(values):
+    generator = [0x3B6A57B2, 0x26508E6D, 0x1EA119FA, 0x3D4233DD, 0x2A1462B3]
+    check = 1
+    for value in values:
+        top = check >> 25
+        check = (check & 0x1FFFFFF) << 5 ^ value
+        for i in range(5):
+            check ^= generator[i] if (top >> i) & 1 else 0
+    return check
+
+
+def age_recipient(key: X25519PrivateKey) -> str:
+    """The key's age recipient: bech32, as age writes it."""
+    raw = key.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    acc, bits, data = 0, 0, []
+    for byte in raw:
+        acc = (acc << 8) | byte
+        bits += 8
+        while bits >= 5:
+            bits -= 5
+            data.append((acc >> bits) & 31)
+    if bits:
+        data.append((acc << (5 - bits)) & 31)
+    hrp = "age"
+    expanded = [ord(c) >> 5 for c in hrp] + [0] + [ord(c) & 31 for c in hrp]
+    polymod = _polymod(expanded + data + [0] * 6) ^ 1
+    checksum = [(polymod >> 5 * (5 - i)) & 31 for i in range(6)]
+    return hrp + "1" + "".join(CHARSET[d] for d in data + checksum)
+
+
+class Issuer:
+    """LS Login, as far as the registry sees it: discovery, keys, and tokens it signs."""
+
+    def __init__(self, name="login"):
+        self.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(self.key.public_key()))
+        jwk.update(kid="rsa1", use="sig", alg="RS256")
+        issuer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.endswith("/.well-known/openid-configuration"):
+                    body = {"issuer": issuer.url, "jwks_uri": issuer.url + "jwks"}
+                elif self.path.endswith("/jwks"):
+                    body = {"keys": [jwk]}
+                else:
+                    self.send_error(404)
+                    return
+                data = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/{name}/"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def token(self, sub, nonce, *, audience=EDITOR, lifetime=300, key=None, **claims):
+        moment = int(time.time())
+        body = {"iss": self.url, "sub": sub, "aud": audience, "iat": moment,
+                "exp": moment + lifetime, "nonce": nonce, **claims}
+        return jwt.encode(body, key or self.key, algorithm="RS256", headers={"kid": "rsa1"})
+
+
+class Person:
+    """Someone with an LS Login account and the two keys the editor makes for them."""
+
+    def __init__(self, issuer: Issuer, sub: str):
+        self.issuer, self.sub = issuer, sub
+        self.signing = ec.generate_private_key(ec.SECP256R1())
+        numbers = self.signing.public_key().public_numbers()
+        self.jwk = {"crv": "P-256", "kty": "EC", "x": b64url(numbers.x.to_bytes(32, "big")),
+                    "y": b64url(numbers.y.to_bytes(32, "big"))}
+        self.result = X25519PrivateKey.generate()
+        self.result_key = age_recipient(self.result)
+
+    def id_token(self, **changes):
+        return self.issuer.token(self.sub, "biochef.login." + b64url(os.urandom(32)), **changes)
+
+    @property
+    def headers(self):
+        return {"Authorization": f"Bearer {self.id_token()}"}
+
+    def keys(self):
+        nonce = documents.member_keys_nonce(self.jwk, self.result_key)
+        return {"ls_aai_id": self.sub, "signing_key": self.jwk, "result_key": self.result_key,
+                "binding_token": self.issuer.token(self.sub, nonce, lifetime=60)}
+
+    def sign(self, document, key=None):
+        document = {k: v for k, v in document.items() if k != "signature"}
+        der = (key or self.signing).sign(documents.canonical(document), ec.ECDSA(hashes.SHA256()))
+        r, s = decode_dss_signature(der)
+        document["signature"] = {"alg": "ES256", "sig": b64url(r.to_bytes(32, "big")
+                                                               + s.to_bytes(32, "big"))}
+        return document
+
+    def member(self, member_id):
+        keys = self.keys()
+        return {"member": member_id, **keys}
+
+
+class Node:
+    def __init__(self, name):
+        self.name = name
+        self.signing = Ed25519PrivateKey.generate()
+        self.encryption = X25519PrivateKey.generate()
+        self.recipient = age_recipient(self.encryption)
+
+    @property
+    def fingerprint(self):
+        return "sha256:" + hashlib.sha256(self.recipient.encode()).hexdigest()
+
+    def decide(self, decision_id, subject_hash, *, action="approve", subject="study_version",
+               reason=None, at=None, key=None):
+        decision = {
+            "schema": documents.DECISION_SCHEMA, "node": self.name, "subject_type": subject,
+            "subject_id": str(decision_id), "subject_hash": subject_hash, "action": action,
+            "user": "dm", "comment": None, "reason": reason,
+            "at": at or datetime.now(timezone.utc).isoformat(),
+        }
+        if subject == "study_version" and action == "approve":
+            decision["dac_confirmed"] = True
+        signature = b64url((key or self.signing).sign(documents.canonical(decision)))
+        return {"decision_id": decision_id, "decision": decision, "signature": signature}
+
+
+class Sites:
+    """The node keys, as the site list would give them."""
+
+    def __init__(self, *nodes):
+        self.nodes = {node.name: node.signing.public_key() for node in nodes}
+        self.down = False
+
+    def node_key(self, name):
+        if self.down:
+            raise NoSiteList("the registry is down")
+        return self.nodes.get(name)
+
+
+def sealed(text_):
+    return {"enc": "age-x25519", "ciphertext": base64.b64encode(text_.encode()).decode()}
+
+
+def sha256_b64(token):
+    return "sha256:" + hashlib.sha256(base64.b64decode(token["ciphertext"])).hexdigest()
+
+
+class StudiesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.issuer = Issuer()
+        cls.other_issuer = Issuer("other")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.issuer.close()
+        cls.other_issuer.close()
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        url = os.environ.get("STUDIES_TEST_DATABASE_URL")
+        if url:
+            engine = create_engine(url)
+            with engine.begin() as connection:
+                connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+            engine.dispose()
+        else:
+            url = f"sqlite:///{self.folder}/studies.db"
+        (self.folder / "secret").write_text(SECRET)
+        self.statement_key = Ed25519PrivateKey.generate()
+        (self.folder / "statement.pem").write_bytes(self.statement_key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption()))
+        self.settings = Settings(
+            database_url=url, oidc_issuers=[self.issuer.url], oidc_audience=EDITOR,
+            editor_origins=[EDITOR_ORIGIN], coordinator_token_file=self.folder / "secret",
+            statement_key_file=self.folder / "statement.pem", keep_ended_days=30)
+        migrate(self.settings)
+        self.database = db.Database(db.make_engine(url))
+        self.addCleanup(self.database.engine.dispose)
+        self.a, self.b = Node("silo-a"), Node("silo-b")
+        self.sites = Sites(self.a, self.b)
+        self.members = TestClient(members_app(self.settings, self.database))
+        self.internal = TestClient(internal_app(self.settings, self.database, self.sites))
+        self.internal.headers["Authorization"] = f"Bearer {SECRET}"
+        self.ana, self.bruno, self.carla, self.mallory = (
+            Person(self.issuer, sub) for sub in ("ana", "bruno", "carla", "mallory"))
+
+    # Helpers that play the editor
+
+    def call(self, person, method, path, body=None, status=None):
+        answer = self.members.request(method, API + path, json=body, headers=person.headers)
+        if status is not None:
+            self.assertEqual(answer.status_code, status, answer.text)
+        return answer
+
+    def draft(self, person=None, **changes):
+        person = person or self.ana
+        document = {"schema": documents.DRAFT_SCHEMA, "goal": "Count reads",
+                    "nodes": [{"node": "silo-a", "datasets": ["a-reads"]},
+                              {"node": "silo-b", "datasets": ["b-reads"]}],
+                    "proposer": person.keys(), "created_at": "2026-12-18T10:00:00Z", **changes}
+        return person.sign(document)
+
+    def create(self):
+        draft = self.draft()
+        study_id = self.call(self.ana, "POST", "/studies", draft, 201).json()["study_id"]
+        self.assertEqual(study_id, "sha256:" + hashlib.sha256(documents.canonical(draft)).hexdigest())
+        return study_id
+
+    def join_request(self, person, study_id, role="runs_jobs", **changes):
+        return person.sign({"schema": documents.JOIN_REQUEST_SCHEMA, "study_id": study_id,
+                            "role": role, **person.keys(), "at": "2026-12-18T10:05:00Z",
+                            **changes})
+
+    def join(self, person, study_id, role="runs_jobs", accept=True):
+        request = self.join_request(person, study_id, role)
+        digest = self.call(person, "POST", f"/studies/{study_id}/join-requests", request,
+                           201).json()["digest"]
+        if accept:
+            self.call(self.ana, "POST", f"/studies/{study_id}/join-requests/{digest}/accept",
+                      status=204)
+        return request, digest
+
+    def version(self, study_id, number=1, previous=None, members=None, **changes):
+        document = {
+            "study_id": study_id, "version": number, "previous_digest": previous,
+            "goal": "Count reads",
+            "members": members if members is not None else [
+                {"member": "m-01", **self.joined[self.ana]},
+                {"member": "m-02", **self.joined[self.bruno]},
+                {"member": "m-03", "result_key": self.carla.result_key}],
+            "nodes": [{"node": "silo-a", "encryption_key": self.a.fingerprint, "datasets": ["a-reads"]},
+                      {"node": "silo-b", "encryption_key": self.b.fingerprint, "datasets": ["b-reads"]}],
+            "output_rules": {"aggregates_only": True, "min_count": 5, "types": ["tsv"],
+                             "max_bytes": 1048576},
+            "result_recipients": "submitter", "ends_at": "2030-01-01T00:00:00Z", "proposer": "m-01",
+            **changes,
+        }
+        return self.ana.sign(document)
+
+    def study(self, *, accept_all=True):
+        """Ana's study with Bruno, Carla who only receives results, and version 1."""
+        study_id = self.create()
+        self.joined = {self.ana: json.loads(json.dumps(
+            self.call(self.ana, "GET", f"/studies/{study_id}/draft", status=200)
+            .json()["draft"]["proposer"]))}
+        for person, role in ((self.bruno, "runs_jobs"), (self.carla, "receives_results")):
+            request, _ = self.join(person, study_id, role, accept=accept_all)
+            self.joined[person] = {k: request[k] for k in
+                                   ("ls_aai_id", "signing_key", "result_key", "binding_token")}
+        v1 = self.version(study_id)
+        digest = self.call(self.ana, "POST", f"/studies/{study_id}/versions", v1, 201).json()["digest"]
+        self.assertEqual(digest, documents.version_digest(v1))
+        return study_id, v1, digest
+
+    def acceptance(self, person, member, study_id, version, digest, nodes=("silo-a", "silo-b"),
+                   at="2026-12-18T11:00:00Z"):
+        tokens = {node: sealed(f"{person.sub}-token-for-{node}-{at}") for node in nodes}
+        acceptance = person.sign({"study_id": study_id, "version": version, "digest": digest,
+                                  "member": member,
+                                  "sealed_tokens": {n: sha256_b64(t) for n, t in tokens.items()},
+                                  "licenses": {}, "at": at})
+        return {"acceptance": acceptance, "sealed_tokens": tokens}
+
+    WORKFLOW = {"nodes": [{"id": "1", "type": "inputWorkflowNode"},
+                          {"id": "2", "type": "workflowNode",
+                           "data": {"repo": "registry.biochef.app/biowasm/samtools@sha256:" + "a" * 64,
+                                    "paramValues": {"command": "view -c"}}}],
+                "edges": [{"source": "1", "sourceHandle": "out", "target": "2"}]}
+
+    # Logging in
+
+    def test_only_an_id_token_from_the_editors_login_is_taken(self):
+        ana = self.ana
+        for headers, message in (
+            ({}, "No ID token"),
+            ({"Authorization": "Bearer not-a-jwt"}, "Not a JWT"),
+            ({"Authorization": f"Bearer {ana.id_token(audience='another-client')}"}, "Audience doesn't match"),
+            ({"Authorization": f"Bearer {ana.id_token(lifetime=-120)}"}, "expired"),
+            ({"Authorization": f"Bearer {ana.id_token(scope='openid')}"}, "access token"),
+            ({"Authorization": f"Bearer {ana.issuer.token('ana', 'not-the-login-nonce')}"},
+             "login nonce"),
+            ({"Authorization": f"Bearer {self.other_issuer.token('ana', 'biochef.login.' + 'A' * 43)}"},
+             "issuer this registry trusts"),
+            ({"Authorization": f"Bearer {ana.id_token(key=rsa.generate_private_key(public_exponent=65537, key_size=2048))}"},
+             "Signature verification failed"),
+        ):
+            with self.subTest(message):
+                answer = self.members.get(API + "/studies", headers=headers)
+                self.assertEqual(answer.status_code, 401, answer.text)
+                self.assertIn(message, answer.json()["detail"])
+        self.assertEqual(self.call(ana, "GET", "/studies", status=200).json(), [])
+
+    def test_the_editor_may_call_from_its_origin_only(self):
+        for origin, allowed in ((EDITOR_ORIGIN, True), ("https://elsewhere.example.org", False)):
+            answer = self.members.options(API + "/studies", headers={
+                "Origin": origin, "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type"})
+            self.assertEqual(answer.headers.get("access-control-allow-origin") == origin, allowed)
+
+    # Drafts and joining
+
+    def test_a_study_from_draft_to_version_one(self):
+        study_id, v1, digest = self.study()
+        for person, role in ((self.ana, "proposer"), (self.bruno, "member"), (self.carla, "member")):
+            view = self.call(person, "GET", f"/studies/{study_id}", status=200).json()
+            self.assertEqual(view["role"], role)
+            self.assertEqual(view["versions"][0]["study_version"], v1)
+            self.assertEqual([n["state"] for n in view["versions"][0]["nodes"]], ["pending", "pending"])
+        self.assertEqual([s["role"] for s in self.call(self.bruno, "GET", "/studies", status=200).json()],
+                         ["member"])
+        # Someone who is not in it learns nothing, not even that it exists.
+        self.assertEqual(self.call(self.mallory, "GET", f"/studies/{study_id}", status=404).json(),
+                         self.call(self.mallory, "GET", f"/studies/sha256:{'0' * 64}", status=404).json())
+
+    def test_a_draft_ties_the_proposers_keys_to_them(self):
+        draft = self.draft()
+        for body, message in (
+            ({**draft, "goal": "Something else"}, "not signed with the proposer's signing key"),
+            (self.draft(proposer={**self.ana.keys(), "result_key": self.bruno.result_key}),
+             "its nonce is not the hash of these keys"),
+            (self.draft(person=self.bruno), "about another person than the one calling"),
+            ({**draft, "extra": 1}, "Extra inputs are not permitted"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.call(self.ana, "POST", "/studies", body, 422).text)
+        # Mallory brings Ana's keys and binding token, but is not Ana.
+        self.assertIn("another person than the one calling",
+                      self.call(self.mallory, "POST", "/studies", draft, 422).text)
+
+    def test_a_join_request_is_the_persons_own(self):
+        study_id = self.create()
+        request = self.join_request(self.bruno, study_id)
+        path = f"/studies/{study_id}/join-requests"
+        for person, body, status, message in (
+            (self.bruno, {**request, "role": "receives_results"}, 422, "not signed with the key it carries"),
+            (self.bruno, self.join_request(self.bruno, "sha256:" + "1" * 64), 422, "another study"),
+            (self.mallory, request, 422, "another person than the one calling"),
+            (self.ana, self.join_request(self.ana, study_id), 409, "in the study already"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.call(person, "POST", path, body, status).text)
+        digest = self.call(self.bruno, "POST", path, request, 201).json()["digest"]
+        self.assertEqual(self.call(self.bruno, "POST", path, request, 201).json()["digest"], digest)
+        # Bruno sees his own; Ana sees every one; Mallory none.
+        self.assertEqual(len(self.call(self.bruno, "GET", path, status=200).json()), 1)
+        self.call(self.mallory, "GET", path, status=404)
+        self.call(self.bruno, "POST", f"{path}/{digest}/accept", status=403)
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=404)
+        self.call(self.ana, "POST", f"{path}/{digest}/accept", status=204)
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+        # New keys mean the proposer looks again.
+        self.bruno = Person(self.issuer, "bruno")
+        self.call(self.bruno, "POST", path, self.join_request(self.bruno, study_id), 201)
+        self.assertFalse(self.call(self.ana, "GET", path, status=200).json()[0]["accepted"])
+
+    def test_refused_or_withdrawn_join_requests_are_deleted(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}/join-requests"
+        _, digest = self.join(self.bruno, study_id, accept=False)
+        self.call(self.ana, "POST", f"{path}/{digest}/refuse", status=204)
+        self.assertEqual(self.call(self.ana, "GET", path, status=200).json(), [])
+        self.join(self.carla, study_id, accept=False)
+        self.call(self.carla, "DELETE", f"{path}/mine", status=204)
+        with self.database.session() as session:
+            self.assertEqual(session.scalars(db.select_one()).all(), [1])
+            self.assertEqual(session.query(db.JoinRequest).count(), 0)
+
+    def test_a_closed_study_takes_no_join_request_and_hides_its_draft(self):
+        study_id = self.create()
+        self.call(self.mallory, "GET", f"/studies/{study_id}/draft", status=200)
+        self.call(self.bruno, "POST", f"/studies/{study_id}/joining", {"open": False}, 403)
+        self.call(self.ana, "POST", f"/studies/{study_id}/joining", {"open": False}, 204)
+        self.call(self.mallory, "GET", f"/studies/{study_id}/draft", status=404)
+        self.assertIn("closed", self.call(self.bruno, "POST", f"/studies/{study_id}/join-requests",
+                                          self.join_request(self.bruno, study_id), 409).text)
+        self.call(self.ana, "GET", f"/studies/{study_id}/draft", status=200)
+
+    # Versions
+
+    def test_versions_only_go_forward_signed_by_the_proposer(self):
+        study_id, v1, digest = self.study()
+        path = f"/studies/{study_id}/versions"
+        self.call(self.ana, "POST", path, v1, 201)
+        for person, body, status, message in (
+            (self.bruno, self.version(study_id, 2, digest), 403, "only the proposer"),
+            (self.ana, {**v1, "goal": "changed"}, 409, "versions never change"),
+            (self.ana, self.version(study_id, 3, digest), 409, "the next version is 2"),
+            (self.ana, self.version(study_id, 2, "sha256:" + "2" * 64), 409, "previous_digest"),
+            (self.ana, {**self.version(study_id, 2, digest), "goal": "x"}, 422,
+             "not signed with the proposer's signing key"),
+            (self.ana, self.version("sha256:" + "3" * 64, 2, digest), 422, "another study"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.call(person, "POST", path, body, status).text)
+        self.call(self.ana, "POST", path, self.version(study_id, 2, digest), 201)
+
+    def test_a_version_lists_only_who_joined_with_those_keys(self):
+        study_id = self.create()
+        self.joined = {self.ana: self.ana.keys()}
+        request, _ = self.join(self.bruno, study_id)
+        self.joined[self.bruno] = {k: request[k] for k in
+                                   ("ls_aai_id", "signing_key", "result_key", "binding_token")}
+        self.join(self.carla, study_id, "receives_results", accept=False)
+        draft_keys = self.call(self.ana, "GET", f"/studies/{study_id}/draft", status=200).json()["draft"]["proposer"]
+        ana = {"member": "m-01", **draft_keys}
+        path = f"/studies/{study_id}/versions"
+        for members, message in (
+            ([ana, {"member": "m-02", **self.mallory.keys()}], "m-02 has no accepted join request"),
+            ([ana, {"member": "m-03", "result_key": self.carla.result_key}], "m-03 has no accepted"),
+            ([ana, {"member": "m-02", "result_key": self.bruno.result_key}], "m-02 has no accepted"),
+            ([{"member": "m-01", **self.ana.keys(), "signing_key": self.bruno.jwk}, self.joined[self.bruno] | {"member": "m-02"}],
+             "the proposer is listed with other keys"),
+        ):
+            with self.subTest(message):
+                body = self.version(study_id, members=members)
+                self.assertIn(message, self.call(self.ana, "POST", path, body, 422).text)
+        self.call(self.ana, "POST", path, self.version(study_id, members=[ana, {"member": "m-02", **self.joined[self.bruno]}]), 201)
+
+    # Acceptances and workflows
+
+    def test_each_member_accepts_for_themselves(self):
+        study_id, v1, digest = self.study()
+        path = f"/studies/{study_id}/versions/1/acceptances"
+        good = self.acceptance(self.bruno, "m-02", study_id, 1, digest)
+        wrong_token = copy.deepcopy(good)
+        wrong_token["sealed_tokens"]["silo-a"] = sealed("another")
+        for person, body, status, message in (
+            (self.ana, good, 403, "another member's"),
+            (self.bruno, self.acceptance(self.bruno, "m-01", study_id, 1, digest), 403, "another member's"),
+            (self.carla, self.acceptance(self.carla, "m-03", study_id, 1, digest), 422,
+             "not a member of this version who runs jobs"),
+            (self.mallory, good, 404, "no such study"),
+            (self.bruno, self.acceptance(self.bruno, "m-02", study_id, 1, "sha256:" + "4" * 64), 422,
+             "another digest"),
+            (self.bruno, wrong_token, 422, "not the one the acceptance names"),
+            (self.bruno, {**good, "acceptance": {**good["acceptance"], "at": "2026-12-18T12:00:00Z"}},
+             422, "not signed with the member's signing key"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.call(person, "POST", path, body, status).text)
+        self.call(self.bruno, "POST", path, good, 204)
+        self.call(self.bruno, "POST", path, good, 204)
+        older = self.acceptance(self.bruno, "m-02", study_id, 1, digest, at="2026-12-18T10:59:00Z")
+        self.assertIn("later acceptance", self.call(self.bruno, "POST", path, older, 409).text)
+        newer = self.acceptance(self.bruno, "m-02", study_id, 1, digest, at="2026-12-18T11:30:00Z")
+        self.call(self.bruno, "POST", path, newer, 204)
+        view = self.call(self.carla, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual(view["versions"][0]["acceptances"], [newer["acceptance"]])
+        self.assertNotIn("ciphertext", json.dumps(view))
+
+    def test_workflows_are_added_by_members_who_run_jobs(self):
+        study_id, v1, digest = self.study()
+        body = {"study_version": 1, "workflow": self.WORKFLOW}
+        path = f"/studies/{study_id}/workflows"
+        self.call(self.carla, "POST", path, body, 403)
+        self.call(self.mallory, "POST", path, body, 404)
+        self.call(self.bruno, "POST", path, {"study_version": 2, "workflow": self.WORKFLOW}, 404)
+        added = self.call(self.bruno, "POST", path, body, 201).json()["digest"]
+        self.assertEqual(added, documents.digest(self.WORKFLOW))
+        self.assertEqual(self.call(self.ana, "POST", path, body, 201).json()["digest"], added)
+        self.call(self.carla, "POST", f"{path}/{added}/withdraw", status=403)
+        self.call(self.ana, "POST", f"{path}/{added}/withdraw", status=204)
+        self.assertTrue(self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+                        .json()["workflows"][0]["withdrawn"])
+
+    # The coordinator's side
+
+    def test_only_the_coordinator_calls_its_api(self):
+        anyone = TestClient(self.internal.app)
+        for headers in ({}, {"Authorization": "Bearer wrong"},
+                        {"Authorization": f"Bearer {self.ana.id_token()}"}):
+            answer = anyone.get(INTERNAL + "/nodes/silo-a/pending", headers=headers)
+            self.assertEqual(answer.status_code, 401)
+
+    def test_each_node_gets_what_is_before_it_and_its_own_tokens(self):
+        study_id, v1, digest = self.study()
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions/1/acceptances",
+                  self.acceptance(self.ana, "m-01", study_id, 1, digest), 204)
+        self.call(self.bruno, "POST", f"/studies/{study_id}/versions/1/acceptances",
+                  self.acceptance(self.bruno, "m-02", study_id, 1, digest, nodes=("silo-b",)), 204)
+        workflow = self.call(self.bruno, "POST", f"/studies/{study_id}/workflows",
+                             {"study_version": 1, "workflow": self.WORKFLOW}, 201).json()["digest"]
+        pending = self.internal.get(INTERNAL + "/nodes/silo-a/pending").json()
+        self.assertEqual(pending["pending_approvals"], [
+            {"kind": "study", "study_id": study_id, "version": 1, "digest": digest},
+            {"kind": "workflow", "study_id": study_id, "version": 1, "digest": workflow}])
+        self.assertEqual(pending["acceptances"], [{"study_id": study_id, "version": 1, "member": "m-01"}])
+        self.assertEqual(len(self.internal.get(INTERNAL + "/nodes/silo-b/pending").json()["acceptances"]), 2)
+        self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-c/pending").json(),
+                         {"pending_approvals": [], "acceptances": []})
+        node = f"{INTERNAL}/nodes/silo-a/studies/{study_id}/versions/1"
+        self.assertEqual(self.internal.get(node).json(), v1)
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-c/studies/{study_id}/versions/1").status_code, 404)
+        tokens = self.internal.get(node + "/acceptances").json()
+        self.assertEqual([t["acceptance"]["member"] for t in tokens], ["m-01"])
+        self.assertEqual(sha256_b64(tokens[0]["sealed_token"]),
+                         tokens[0]["acceptance"]["sealed_tokens"]["silo-a"])
+        joining = self.internal.get(node + "/joining").json()
+        self.assertEqual(documents.study_id_of(joining["draft"]), study_id)
+        self.assertEqual(sorted(j["ls_aai_id"] for j in joining["join_requests"]), ["bruno", "carla"])
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-a/workflows/{workflow}").json(),
+                         self.WORKFLOW)
+
+    def test_a_decision_is_kept_only_as_the_node_signed_it(self):
+        study_id, v1, digest = self.study()
+        approval = self.a.decide(7, digest)
+        for body, status, message in (
+            ({**approval, "signature": self.a.decide(8, digest)["signature"]}, 422, "not signed with the node's key"),
+            (self.a.decide(7, digest, key=self.b.signing), 422, "not signed with the node's key"),
+            (Node("silo-c").decide(1, digest), 422, "silo-c is not on the site list"),
+            (self.a.decide(9, "sha256:" + "5" * 64), 404, "no version with this digest"),
+            (self.a.decide(9, digest, subject="workflow_version"), 404, "no workflow"),
+        ):
+            with self.subTest(message):
+                answer = self.internal.post(INTERNAL + "/decisions", json=body)
+                self.assertEqual(answer.status_code, status, answer.text)
+                self.assertIn(message, answer.text)
+        self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=approval).status_code, 204)
+        self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=approval).status_code, 204)
+        other = self.a.decide(7, digest, action="refuse")
+        self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=other).status_code, 409)
+        self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-a/pending").json()["pending_approvals"], [])
+        nodes = self.call(self.bruno, "GET", f"/studies/{study_id}", status=200).json()["versions"][0]["nodes"]
+        self.assertEqual([n["state"] for n in nodes], ["approved", "pending"])
+        # The editor checks the signature itself, against the site list.
+        kept = nodes[0]["decisions"][0]
+        self.assertTrue(documents.ed25519_valid(self.a.signing.public_key(), kept["decision"],
+                                                kept["signature"]))
+
+    def test_one_workflow_in_two_studies_is_decided_for_each(self):
+        def workflows(study_id):
+            view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+            return [n["state"] for n in view["workflows"][0]["nodes"]]
+
+        def pending():
+            return [(p["study_id"], p["kind"]) for p in self.internal.get(
+                INTERNAL + "/nodes/silo-a/pending").json()["pending_approvals"]]
+
+        first, _, first_digest = self.study()
+        second = self.call(self.ana, "POST", "/studies", self.draft(goal="Count reads, again"),
+                           201).json()["study_id"]
+        v1 = self.version(second, members=[{"member": "m-01", **self.joined[self.ana]}])
+        second_digest = self.call(self.ana, "POST", f"/studies/{second}/versions", v1,
+                                  201).json()["digest"]
+        for study_id in (first, second):
+            workflow = self.call(self.ana, "POST", f"/studies/{study_id}/workflows",
+                                 {"study_version": 1, "workflow": self.WORKFLOW}, 201).json()["digest"]
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, first_digest))
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(2, second_digest))
+        # The node's own ids for the workflow: 11 in the first study, 12 in the second.
+        approve = self.a.decide(3, workflow, subject="workflow_version")
+        approve["decision"]["subject_id"] = "11"
+        approve["signature"] = b64url(self.a.signing.sign(documents.canonical(approve["decision"])))
+        self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=approve).status_code, 204)
+        self.assertEqual(pending(), [(second, "workflow")])
+        self.assertEqual((workflows(first), workflows(second)), (["approved", "pending"], ["pending", "pending"]))
+        for decision_id, subject_id, action in ((4, "12", "approve"), (5, "11", "withdraw")):
+            body = self.a.decide(decision_id, workflow, subject="workflow_version", action=action)
+            body["decision"]["subject_id"] = subject_id
+            body["signature"] = b64url(self.a.signing.sign(documents.canonical(body["decision"])))
+            self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=body).status_code, 204)
+        self.assertEqual(pending(), [])
+        self.assertEqual((workflows(first), workflows(second)), (["withdrawn", "pending"], ["approved", "pending"]))
+
+    def test_with_no_site_list_in_date_no_decision_is_taken(self):
+        study_id, v1, digest = self.study()
+        self.sites.down = True
+        answer = self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, digest))
+        self.assertEqual(answer.status_code, 503)
+        self.assertEqual(answer.headers["retry-after"], "60")
+
+    def test_approving_a_newer_version_takes_older_ones_off_the_list(self):
+        study_id, v1, digest = self.study()
+        v2 = self.version(study_id, 2, digest, goal="Count reads again")
+        digest2 = self.call(self.ana, "POST", f"/studies/{study_id}/versions", v2, 201).json()["digest"]
+        self.assertEqual([p["version"] for p in self.internal.get(INTERNAL + "/nodes/silo-a/pending")
+                          .json()["pending_approvals"]], [1, 2])
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, digest2))
+        self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-a/pending").json()["pending_approvals"], [])
+        self.internal.post(INTERNAL + "/decisions", json=self.b.decide(1, digest))
+        self.internal.post(INTERNAL + "/decisions", json=self.b.decide(
+            2, digest, action="withdraw", reason="superseded"))
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual([n["state"] for n in view["versions"][0]["nodes"]], ["pending", "superseded"])
+
+    def test_the_statement_names_the_newest_version_and_is_signed_by_the_registry(self):
+        study_id, v1, digest = self.study()
+        path = f"{INTERNAL}/studies/{study_id}/statement"
+        first = self.internal.get(path).json()
+        statement = first["statement"]
+        self.assertEqual((statement["schema"], statement["version"], statement["digest"]),
+                         (documents.STATEMENT_SCHEMA, 1, digest))
+        self.assertEqual(datetime.fromisoformat(statement["expires_at"])
+                         - datetime.fromisoformat(statement["signed_at"]), timedelta(hours=1))
+        self.assertTrue(documents.ed25519_valid(self.statement_key.public_key(), statement,
+                                                first["signature"]))
+        self.assertEqual(self.internal.get(path).json(), first)
+        self.assertEqual(self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+                         .json()["statement"], first)
+        v2 = self.version(study_id, 2, digest)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", v2, 201)
+        self.assertEqual(self.internal.get(path).json()["statement"]["version"], 2)
+        self.assertEqual(self.internal.get(f"{INTERNAL}/studies/sha256:{'6' * 64}/statement").status_code, 404)
+
+    # The end of a study
+
+    def test_an_ended_study_takes_nothing_and_goes_after_its_keep_period(self):
+        study_id, v1, digest = self.study()
+        with self.database.session() as session:
+            study = session.get(db.Study, study_id)
+            study.ends_at = datetime.now(timezone.utc) - timedelta(days=1)
+            study.delete_after = datetime.now(timezone.utc) + timedelta(days=29)
+        accept = self.acceptance(self.bruno, "m-02", study_id, 1, digest)
+        self.assertIn("ended", self.call(self.bruno, "POST",
+                                         f"/studies/{study_id}/versions/1/acceptances", accept, 409).text)
+        self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-a/pending").json()["pending_approvals"], [])
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+        with self.database.session() as session:
+            self.assertEqual(registry.expire(session, datetime.now(timezone.utc)), 0)
+            self.assertEqual(registry.expire(session, datetime.now(timezone.utc) + timedelta(days=30)), 1)
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=404)
+        with self.database.session() as session:
+            for table in (db.Version, db.VersionNode, db.JoinRequest, db.Acceptance):
+                self.assertEqual(session.query(table).count(), 0, table.__tablename__)
+
+
+class SiteListReaderTest(unittest.TestCase):
+    """The node keys come from the signed site list in a registry."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+        self.registry = test_mirror.FakeRegistry()
+        self.addCleanup(self.registry.close)
+        self.key = Ed25519PrivateKey.generate()
+        (self.folder / "key.pem").write_bytes(self.key.private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
+        (self.folder / "public.pem").write_bytes(self.key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        from tests.test_sitelist import SILO_A
+        (self.folder / "nodes").mkdir()
+        (self.folder / "nodes" / "silo-a.json").write_text(json.dumps(SILO_A))
+        self.silo_a = SILO_A
+
+    def publish(self, days=30):
+        build_site_list(self.folder / "nodes", self.folder / "out", self.folder / "key.pem", days)
+        publish_site_list(self.folder / "out", self.registry.address, self.folder / "public.pem")
+
+    def reader(self, key="public.pem"):
+        return SiteList(f"http://{self.registry.address}", self.folder / key)
+
+    def test_a_node_key_is_read_from_the_published_list(self):
+        self.publish()
+        key = self.reader().node_key(self.silo_a["node"])
+        self.assertEqual(base64.b64encode(key.public_bytes(serialization.Encoding.DER,
+                                                           serialization.PublicFormat.SubjectPublicKeyInfo)).decode(),
+                         self.silo_a["signing_key"])
+        self.assertIsNone(self.reader().node_key("silo-z"))
+
+    def test_no_list_another_key_or_an_expired_list_gives_no_key(self):
+        with self.assertRaises(NoSiteList):
+            self.reader().node_key("silo-a")
+        self.publish()
+        other = Ed25519PrivateKey.generate()
+        (self.folder / "other.pem").write_bytes(other.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        with self.assertRaisesRegex(NoSiteList, "not signed with this key"):
+            self.reader("other.pem").node_key("silo-a")
+        reader = self.reader()
+        reader.node_key(self.silo_a["node"])
+        reader._document = {**reader._document, "expires_at": "2020-01-01T00:00:00+00:00"}
+        reader._read_at = reader.clock()
+        self.assertIsNotNone(reader.node_key(self.silo_a["node"]))  # read again, in date
+
+
+if __name__ == "__main__":
+    unittest.main()
