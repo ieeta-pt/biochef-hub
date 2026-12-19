@@ -37,8 +37,13 @@ class Settings(BaseSettings):
     )
 
     # The coordinator's API
-    coordinator_token_file: Path | None = Field(
-        None, description="A file holding the secret the coordinator sends as its bearer token."
+    internal_cert_file: Path | None = Field(
+        None, description="This API's own certificate, in PEM, which the coordinator checks."
+    )
+    internal_key_file: Path | None = Field(None, description="Its private key, in PEM.")
+    coordinator_cert_file: Path | None = Field(
+        None, description="The coordinator's client certificate, in PEM. A connection that "
+        "shows another, or none, is refused. Two in one file while it is being replaced."
     )
     statement_key_file: Path | None = Field(
         None, description="The Ed25519 private key, in PEM, that signs the latest-version "
@@ -73,12 +78,3 @@ class Settings(BaseSettings):
         if not at or ":" in user:
             raise ValueError("STUDIES_DATABASE_URL names its user, and no password")
         return f"{DRIVER}{user}:{password}@{host}"
-
-
-def secret(path: Path | None, name: str) -> str:
-    if path is None:
-        raise RuntimeError(f"STUDIES_{name} is required")
-    value = path.read_text().strip()
-    if not value:
-        raise RuntimeError(f"STUDIES_{name} names an empty file")
-    return value

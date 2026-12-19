@@ -271,13 +271,6 @@ def store_version(session: Session, study_id: str, raw: dict, caller: Caller, no
     return digest
 
 
-def _runner(document: dict, member: str) -> dict:
-    entry = next((m for m in document["members"] if m["member"] == member), None)
-    if entry is None or "signing_key" not in entry:
-        raise RegistryError(422, f"{member} is not a member of this version who runs jobs")
-    return entry
-
-
 def store_acceptance(session: Session, study_id: str, version: int, raw: dict, caller: Caller,
                      now: datetime) -> None:
     study = _study(session, study_id)
@@ -292,14 +285,21 @@ def store_acceptance(session: Session, study_id: str, version: int, raw: dict, c
     if submission.acceptance.digest != row.digest:
         raise RegistryError(422, "the acceptance names another digest than this version's")
     document = _loaded(row.document)
-    entry = _runner(document, submission.acceptance.member)
+    entry = next((m for m in document["members"] if m["member"] == submission.acceptance.member),
+                 None)
+    if entry is None:
+        raise RegistryError(422, f"{submission.acceptance.member} is not a member of this version")
     if not _same_keys(entry, keys):
         raise RegistryError(403, "the acceptance is another member's")
-    if not documents.es256_valid(entry["signing_key"], acceptance):
+    # A version lists no signing key for who only receives results: theirs is the one
+    # their join request carries, which each node gets too.
+    if not documents.es256_valid(keys["signing_key"], acceptance):
         raise RegistryError(422, "the acceptance is not signed with the member's signing key")
     nodes = {node["node"] for node in document["nodes"]}
     if not set(submission.acceptance.sealed_tokens) <= nodes:
         raise RegistryError(422, "a sealed token for a node the version does not name")
+    if not set(submission.acceptance.licenses) <= nodes:
+        raise RegistryError(422, "licenses for a node the version does not name")
 
     at = _time(submission.acceptance.at)
     held = session.scalar(select(db.Acceptance).where(
@@ -445,7 +445,7 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
 
 def pending_for(session: Session, node: str, now: datetime) -> dict:
     """What the coordinator passes on to one node: versions and workflows it has not
-    decided, and the acceptances that name it."""
+    decided, and the acceptances of the versions that name it."""
     # By study: one workflow can be in several studies, each decided on its own.
     decided = {(row.study_id, row.subject_hash) for row in session.scalars(
         select(db.Decision).where(db.Decision.node == node)).all()}
@@ -479,7 +479,7 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
                             "version": row.study_version, "digest": row.digest})
     acceptances = []
     for row in session.scalars(select(db.Acceptance).order_by(db.Acceptance.stored_at)).all():
-        if (row.study_id, row.version) in live and node in row.tokens():
+        if (row.study_id, row.version) in live:
             acceptances.append({"study_id": row.study_id, "version": row.version,
                                 "member": row.member})
     return {"pending_approvals": pending, "acceptances": acceptances}
@@ -511,8 +511,9 @@ def acceptances_for(session: Session, study_id: str, version: int, node: str) ->
     rows = session.scalars(select(db.Acceptance).where(
         db.Acceptance.study_id == study_id, db.Acceptance.version == version)
         .order_by(db.Acceptance.member)).all()
-    return [{"acceptance": _loaded(row.document), "sealed_token": row.tokens()[node]}
-            for row in rows if node in row.tokens()]
+    return [{"acceptance": _loaded(row.document)}
+            | ({"sealed_token": row.tokens()[node]} if node in row.tokens() else {})
+            for row in rows]
 
 
 def workflow_for(session: Session, digest: str, node: str) -> dict:

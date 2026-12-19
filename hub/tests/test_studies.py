@@ -18,18 +18,22 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import jwt
+import requests
+import uvicorn
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
+from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, text
 
 from sitelist.sitelist import build as build_site_list
 from sitelist.sitelist import publish as publish_site_list
 from studies import db, documents, registry
-from studies.__main__ import migrate
+from studies.__main__ import answers_over_tls, migrate, mutual_tls
 from studies.app import API, INTERNAL, internal_app, members_app
 from studies.config import Settings
 from studies.sites import NoSiteList, SiteList
@@ -37,8 +41,24 @@ from tests import test_mirror
 
 EDITOR = "biochef-editor"
 EDITOR_ORIGIN = "https://biochef.example.org"
-SECRET = "coordinator-secret-for-tests"
 CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+
+def certificate(folder, name):
+    """A certificate that signs itself, as `name`.pem and `name`.key."""
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    now = datetime.now(timezone.utc)
+    made = (x509.CertificateBuilder().subject_name(subject).issuer_name(subject)
+            .public_key(key.public_key()).serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+            .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+            .sign(key, hashes.SHA256()))
+    (folder / f"{name}.pem").write_bytes(made.public_bytes(serialization.Encoding.PEM))
+    (folder / f"{name}.key").write_bytes(key.private_bytes(
+        serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption()))
 
 
 def b64url(data: bytes) -> str:
@@ -224,14 +244,13 @@ class StudiesTest(unittest.TestCase):
             engine.dispose()
         else:
             url = f"sqlite:///{self.folder}/studies.db"
-        (self.folder / "secret").write_text(SECRET)
         self.statement_key = Ed25519PrivateKey.generate()
         (self.folder / "statement.pem").write_bytes(self.statement_key.private_bytes(
             serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
             serialization.NoEncryption()))
         self.settings = Settings(
             database_url=url, oidc_issuers=[self.issuer.url], oidc_audience=EDITOR,
-            editor_origins=[EDITOR_ORIGIN], coordinator_token_file=self.folder / "secret",
+            editor_origins=[EDITOR_ORIGIN],
             statement_key_file=self.folder / "statement.pem", keep_ended_days=30)
         migrate(self.settings)
         self.database = db.Database(db.make_engine(url))
@@ -240,7 +259,6 @@ class StudiesTest(unittest.TestCase):
         self.sites = Sites(self.a, self.b)
         self.members = TestClient(members_app(self.settings, self.database))
         self.internal = TestClient(internal_app(self.settings, self.database, self.sites))
-        self.internal.headers["Authorization"] = f"Bearer {SECRET}"
         self.ana, self.bruno, self.carla, self.mallory = (
             Person(self.issuer, sub) for sub in ("ana", "bruno", "carla", "mallory"))
 
@@ -313,12 +331,12 @@ class StudiesTest(unittest.TestCase):
         return study_id, v1, digest
 
     def acceptance(self, person, member, study_id, version, digest, nodes=("silo-a", "silo-b"),
-                   at="2026-12-18T11:00:00Z"):
+                   at="2026-12-18T11:00:00Z", licenses=None):
         tokens = {node: sealed(f"{person.sub}-token-for-{node}-{at}") for node in nodes}
         acceptance = person.sign({"study_id": study_id, "version": version, "digest": digest,
                                   "member": member,
                                   "sealed_tokens": {n: sha256_b64(t) for n, t in tokens.items()},
-                                  "licenses": {}, "at": at})
+                                  "licenses": licenses or {}, "at": at})
         return {"acceptance": acceptance, "sealed_tokens": tokens}
 
     WORKFLOW = {"nodes": [{"id": "1", "type": "inputWorkflowNode"},
@@ -487,8 +505,15 @@ class StudiesTest(unittest.TestCase):
         for person, body, status, message in (
             (self.ana, good, 403, "another member's"),
             (self.bruno, self.acceptance(self.bruno, "m-01", study_id, 1, digest), 403, "another member's"),
-            (self.carla, self.acceptance(self.carla, "m-03", study_id, 1, digest), 422,
-             "not a member of this version who runs jobs"),
+            (self.bruno, self.acceptance(self.bruno, "m-09", study_id, 1, digest), 422,
+             "m-09 is not a member of this version"),
+            (self.carla, {"acceptance": self.bruno.sign({
+                k: v for k, v in self.acceptance(self.carla, "m-03", study_id, 1, digest, nodes=())
+                ["acceptance"].items() if k != "signature"}), "sealed_tokens": {}}, 422,
+             "not signed with the member's signing key"),
+            (self.carla, self.acceptance(self.carla, "m-03", study_id, 1, digest, nodes=(),
+                                         licenses={"silo-c": []}), 422,
+             "licenses for a node the version does not name"),
             (self.mallory, good, 404, "no such study"),
             (self.bruno, self.acceptance(self.bruno, "m-02", study_id, 1, "sha256:" + "4" * 64), 422,
              "another digest"),
@@ -508,6 +533,20 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual(view["versions"][0]["acceptances"], [newer["acceptance"]])
         self.assertNotIn("ciphertext", json.dumps(view))
 
+    def test_who_only_receives_results_accepts_too_with_no_token(self):
+        study_id, v1, digest = self.study()
+        license_ = {"silo-a": [{"id": 1, "digest": "sha256:" + "5" * 64}]}
+        body = self.acceptance(self.carla, "m-03", study_id, 1, digest, nodes=(), licenses=license_)
+        self.call(self.carla, "POST", f"/studies/{study_id}/versions/1/acceptances", body, 204)
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual(view["versions"][0]["acceptances"], [body["acceptance"]])
+        for node in ("silo-a", "silo-b"):
+            self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/{node}/pending").json()["acceptances"],
+                             [{"study_id": study_id, "version": 1, "member": "m-03"}])
+            self.assertEqual(self.internal.get(
+                f"{INTERNAL}/nodes/{node}/studies/{study_id}/versions/1/acceptances").json(),
+                [{"acceptance": body["acceptance"]}])
+
     def test_workflows_are_added_by_members_who_run_jobs(self):
         study_id, v1, digest = self.study()
         body = {"study_version": 1, "workflow": self.WORKFLOW}
@@ -526,11 +565,37 @@ class StudiesTest(unittest.TestCase):
     # The coordinator's side
 
     def test_only_the_coordinator_calls_its_api(self):
-        anyone = TestClient(self.internal.app)
-        for headers in ({}, {"Authorization": "Bearer wrong"},
-                        {"Authorization": f"Bearer {self.ana.id_token()}"}):
-            answer = anyone.get(INTERNAL + "/nodes/silo-a/pending", headers=headers)
-            self.assertEqual(answer.status_code, 401)
+        for name in ("studies", "coordinator", "stranger"):
+            certificate(self.folder, name)
+        settings = self.settings.model_copy(update={
+            "internal_cert_file": self.folder / "studies.pem",
+            "internal_key_file": self.folder / "studies.key",
+            "coordinator_cert_file": self.folder / "coordinator.pem"})
+        with self.assertRaisesRegex(RuntimeError, "STUDIES_COORDINATOR_CERT_FILE required"):
+            mutual_tls(settings.model_copy(update={"coordinator_cert_file": None}))
+        server = uvicorn.Server(uvicorn.Config(
+            internal_app(settings, self.database, self.sites), host="127.0.0.1", port=0,
+            log_level="critical", **mutual_tls(settings)))
+        thread = threading.Thread(target=server.run)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(setattr, server, "should_exit", True)
+        while not server.started:
+            self.assertTrue(thread.is_alive())
+            time.sleep(0.01)
+        port = server.servers[0].sockets[0].getsockname()[1]
+
+        def call(name):
+            pair = name and (str(self.folder / f"{name}.pem"), str(self.folder / f"{name}.key"))
+            return requests.get(f"https://localhost:{port}{INTERNAL}/nodes/silo-a/pending",
+                                cert=pair, verify=str(self.folder / "studies.pem"), timeout=10)
+        self.assertEqual(call("coordinator").status_code, 200)
+        for name in (None, "stranger", "studies"):
+            with self.subTest(name), self.assertRaises(requests.ConnectionError):
+                call(name)
+        self.assertTrue(answers_over_tls(settings, port))
+        self.assertFalse(answers_over_tls(settings.model_copy(update={
+            "internal_cert_file": self.folder / "stranger.pem"}), port))
 
     def test_each_node_gets_what_is_before_it_and_its_own_tokens(self):
         study_id, v1, digest = self.study()
@@ -544,7 +609,7 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual(pending["pending_approvals"], [
             {"kind": "study", "study_id": study_id, "version": 1, "digest": digest},
             {"kind": "workflow", "study_id": study_id, "version": 1, "digest": workflow}])
-        self.assertEqual(pending["acceptances"], [{"study_id": study_id, "version": 1, "member": "m-01"}])
+        self.assertEqual([entry["member"] for entry in pending["acceptances"]], ["m-01", "m-02"])
         self.assertEqual(len(self.internal.get(INTERNAL + "/nodes/silo-b/pending").json()["acceptances"]), 2)
         self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-c/pending").json(),
                          {"pending_approvals": [], "acceptances": []})
@@ -552,7 +617,8 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual(self.internal.get(node).json(), v1)
         self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-c/studies/{study_id}/versions/1").status_code, 404)
         tokens = self.internal.get(node + "/acceptances").json()
-        self.assertEqual([t["acceptance"]["member"] for t in tokens], ["m-01"])
+        self.assertEqual([(t["acceptance"]["member"], "sealed_token" in t) for t in tokens],
+                         [("m-01", True), ("m-02", False)])
         self.assertEqual(sha256_b64(tokens[0]["sealed_token"]),
                          tokens[0]["acceptance"]["sealed_tokens"]["silo-a"])
         joining = self.internal.get(node + "/joining").json()

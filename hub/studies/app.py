@@ -3,8 +3,9 @@
 - members: what the editor calls, with the member's ID token. Public, behind the
   central proxy. It holds no key.
 - internal: what the coordinator calls to pass documents to nodes and their decisions
-  back, and where the latest-version statements are signed. It is on the internal
-  network only, and alone holds the statement key.
+  back, and where the latest-version statements are signed. It is on a network with
+  the coordinator only, asks for its certificate (__main__.py), and alone holds the
+  statement key.
 """
 
 import asyncio
@@ -21,8 +22,8 @@ from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from studies import db, registry
-from studies.auth import Coordinator, CurrentMember, Issuers
-from studies.config import Settings, secret
+from studies.auth import CurrentMember, Issuers
+from studies.config import Settings
 from studies.sites import NoSiteList, SiteList
 
 API = "/api/v1"
@@ -194,7 +195,6 @@ def _statement_key(settings: Settings) -> Ed25519PrivateKey:
 
 def internal_app(settings: Settings, database: db.Database | None = None,
                  sites: SiteList | None = None) -> FastAPI:
-    coordinator_secret = secret(settings.coordinator_token_file, "COORDINATOR_TOKEN_FILE")
     key = _statement_key(settings)
     if sites is None:
         if not settings.site_list_registry or settings.site_list_public_key_file is None:
@@ -222,11 +222,10 @@ def internal_app(settings: Settings, database: db.Database | None = None,
     app = FastAPI(title="BioChef studies registry, the coordinator's side", version="1",
                   lifespan=lifespan)
     app.state.settings, app.state.db, app.state.sites = settings, database, sites
-    app.state.coordinator_secret = coordinator_secret
     app.add_middleware(BodyLimit)
     _errors(app)
     _health(app)
-    router = APIRouter(prefix=INTERNAL, dependencies=[Coordinator])
+    router = APIRouter(prefix=INTERNAL)
 
     def run(work):
         with database.session() as session:
@@ -248,7 +247,7 @@ def internal_app(settings: Settings, database: db.Database | None = None,
         return run(lambda s: registry.joining_for(s, study_id, version, node))
 
     @router.get("/nodes/{node}/studies/{study_id}/versions/{version}/acceptances",
-                summary="The acceptances that name the node, each with its sealed token")
+                summary="The version's acceptances, each with the node's sealed token if it has one")
     def acceptances(node: NodePath, study_id: StudyId, version: int) -> list[dict]:
         return run(lambda s: registry.acceptances_for(s, study_id, version, node))
 

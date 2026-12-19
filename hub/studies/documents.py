@@ -223,15 +223,13 @@ class Acceptance(Signed):
     version: int
     digest: Digest
     member: MemberId
-    sealed_tokens: dict[NodeName, Digest] = Field(min_length=1, max_length=MAX_NODES)
+    sealed_tokens: dict[NodeName, Digest] = Field(default={}, max_length=MAX_NODES)
     licenses: dict[NodeName, list[AcceptedLicense]] = Field(default={}, max_length=MAX_NODES)
     at: Timestamp
     signature: Signature
 
     @model_validator(mode="after")
-    def _licenses_for_named_nodes_once_each(self) -> Self:
-        if not set(self.licenses) <= set(self.sealed_tokens):
-            raise ValueError("licenses only for nodes the acceptance has a sealed token for")
+    def _each_license_once(self) -> Self:
         for node, licenses in self.licenses.items():
             if len(licenses) > MAX_LICENSES:
                 raise ValueError(f"at most {MAX_LICENSES} licenses for {node}")

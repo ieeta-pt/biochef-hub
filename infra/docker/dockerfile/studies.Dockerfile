@@ -1,8 +1,9 @@
 # The studies registry. One image, two APIs:
 #
 #   members    the editor's, on 8080, behind the central proxy
-#   internal   the coordinator's, on 8081, on the internal network only. It
-#              updates the database at start and alone holds the statement key.
+#   internal   the coordinator's, on 8081, over mutual TLS, on a network with the
+#              coordinator only. It updates the database at start and alone holds
+#              the statement key.
 #
 # The build context is the repository's root:
 #

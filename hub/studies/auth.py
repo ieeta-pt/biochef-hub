@@ -1,4 +1,5 @@
-"""Who calls: a member by their ID token, or the coordinator by its secret.
+"""Who calls the members' API: a member, by their ID token. The coordinator's API asks
+for the coordinator's certificate before a request is read (__main__.py).
 
 The member's ID token is checked as biochef-coordinator's auth.py checks it: against
 the issuer's published keys, for the editor, still valid, from the editor's login
@@ -10,7 +11,6 @@ hash of those keys. The registry checks it when a draft or a join request arrive
 so nobody files keys in another person's name. Nodes check it again on their own.
 """
 
-import hmac
 import http.client
 import json
 import logging
@@ -40,7 +40,6 @@ bearer = HTTPBearer(
     scheme_name="IdToken",
     description="The member's ID token from the editor's login. Never an access token.",
 )
-coordinator_bearer = HTTPBearer(auto_error=False, scheme_name="CoordinatorSecret")
 
 
 class Unauthenticated(HTTPException):
@@ -180,16 +179,4 @@ def current_member(
     return request.app.state.issuers.member(credentials.credentials)
 
 
-def the_coordinator(
-    request: Request,
-    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(coordinator_bearer)],
-) -> None:
-    secret = request.app.state.coordinator_secret
-    if credentials is None or not hmac.compare_digest(
-        credentials.credentials.encode(), secret.encode()
-    ):
-        raise Unauthenticated("Only the coordinator calls this API.")
-
-
 CurrentMember = Annotated[Caller, Depends(current_member)]
-Coordinator = Depends(the_coordinator)

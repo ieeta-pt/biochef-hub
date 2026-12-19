@@ -13,9 +13,11 @@ Both run from `infra/docker/dockerfile/studies.Dockerfile` and share one Postgre
 | Command | Port | Who calls it | Where it runs |
 |---|---|---|---|
 | `python -m studies members` | 8080 | The editor, with the member's LS Login ID token, at `/api/v1` | Behind the central proxy |
-| `python -m studies internal` | 8081 | The coordinator, with its own secret, at `/internal/v1` | On the internal network only |
+| `python -m studies internal` | 8081, TLS | The coordinator, with its client certificate, at `/internal/v1` | On a network with the coordinator only |
 
 `internal` brings the database up to date at start (`python -m studies migrate` does it alone). It is the only one that holds the key that signs the latest-version statements. Once an hour it deletes every study past its keep period. Both answer `GET /healthz`. Each one's OpenAPI document is at `/openapi.json`.
+
+The coordinator and `internal` know each other by their certificates, with no authority in between: `internal` trusts only the coordinator's (`STUDIES_COORDINATOR_CERT_FILE`), and the coordinator only this one. A connection that shows another certificate, or none, ends before any request is read. To replace the coordinator's, put both in the file, restart, change the coordinator's, then take the old one out.
 
 ## The members' API
 
@@ -32,7 +34,7 @@ Every call carries the member's ID token from the editor's login, checked as the
 | `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own. It is deleted |
 | `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
 | `POST /studies/{id}/versions` | The proposer: a version they signed |
-| `POST /studies/{id}/versions/{v}/acceptances` | A member who runs jobs: their signed acceptance and a sealed token for each node it names |
+| `POST /studies/{id}/versions/{v}/acceptances` | Every member, those who only receive results too: their signed acceptance, and a sealed token for each node it names, if any |
 | `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}` |
 | `POST /studies/{id}/workflows/{digest}/withdraw` | Whoever added it, or the proposer |
 | `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out |
@@ -43,9 +45,9 @@ A study someone is not in answers 404, as one that doesn't exist does.
 
 | Route | What |
 |---|---|
-| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances that name it, in the shapes of the agent API's poll |
+| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll |
 | `GET /nodes/{node}/studies/{id}/versions/{v}` | A version that names the node |
-| `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The acceptances, each with only this node's sealed token |
+| `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The version's acceptances, each with this node's sealed token if it names one |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/joining` | The draft and the accepted join requests, for the node's own checks |
 | `GET /nodes/{node}/workflows/{digest}` | A workflow added to a version that names the node |
 | `POST /decisions` | A node's decision as the node sent it: `{decision_id, decision, signature}` |
@@ -92,7 +94,7 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 - **Join requests:** for this study, while it is open; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
 - **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
-- **Acceptances:** by the member themselves, signed with the key the version lists for them, for that version's digest, with one sealed token for each node named, and only nodes the version names. A later one replaces an earlier one. None after the study ends.
+- **Acceptances:** by the member themselves, signed with the key they joined with, for that version's digest, with one sealed token for each node it names, if any. Tokens and licences only for nodes the version names. A later one replaces an earlier one. None after the study ends.
 - **Decisions:** signed by a node on the site list, about a version or a workflow that names that node. The same `decision_id` with other content is refused.
 
 ## Settings
