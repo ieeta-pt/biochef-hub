@@ -309,12 +309,20 @@ class VersionDecision(Signed):
     at: Timestamp
     reason: Literal["superseded"] | None
     dac_confirmed: Literal[True] | None = None
+    # Of the study version a workflow is decided for: one workflow can be in several studies.
+    study_digest: Digest | None = None
 
     @model_validator(mode="after")
     def _dac_only_on_study_approval(self) -> Self:
         study_approval = self.subject_type == "study_version" and self.action == "approve"
         if study_approval != (self.dac_confirmed is True):
             raise ValueError("dac_confirmed belongs to a study approval, which needs it")
+        return self
+
+    @model_validator(mode="after")
+    def _study_only_on_a_workflow(self) -> Self:
+        if (self.subject_type == "workflow_version") != (self.study_digest is not None):
+            raise ValueError("study_digest belongs to a decision on a workflow, which needs it")
         return self
 
 

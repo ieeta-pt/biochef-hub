@@ -535,20 +535,17 @@ def store_decision(session: Session, raw: dict, node_key, now: datetime) -> None
         raise RegistryError(422, "the decision is not signed with the node's key")
     if decision.subject_hash is None:
         raise RegistryError(422, "a decision on a version names its digest")
-    if decision.subject_type == "study_version":
-        row = session.scalar(select(db.Version).where(db.Version.digest == decision.subject_hash))
-        if row is None or session.get(db.VersionNode,
-                                      (row.study_id, row.version, decision.node)) is None:
-            raise RegistryError(404, "no version with this digest names the node")
-        study_id = row.study_id
-    else:
-        before = [row for row in session.scalars(select(db.Workflow).where(
-                      db.Workflow.digest == decision.subject_hash).order_by(db.Workflow.stored_at))
-                  if session.get(db.VersionNode,
-                                 (row.study_id, row.study_version, decision.node)) is not None]
-        if not before:
-            raise RegistryError(404, "no workflow with this digest is before the node")
-        study_id = _workflow_study(session, decision, before)
+    workflow = decision.subject_type == "workflow_version"
+    version = session.scalar(select(db.Version).where(
+        db.Version.digest == (decision.study_digest if workflow else decision.subject_hash)))
+    if version is None or session.get(db.VersionNode, (version.study_id, version.version,
+                                                       decision.node)) is None:
+        raise RegistryError(404, "no version with this digest names the node")
+    study_id = version.study_id
+    if workflow and session.scalar(select(db.Workflow).where(
+            db.Workflow.study_id == study_id, db.Workflow.study_version == version.version,
+            db.Workflow.digest == decision.subject_hash)) is None:
+        raise RegistryError(404, "no workflow with this digest in that study version")
     stored = _stored(raw["decision"])
     held = session.get(db.Decision, (decision.node, approval.decision_id))
     if held is not None:
@@ -560,22 +557,6 @@ def store_decision(session: Session, raw: dict, node_key, now: datetime) -> None
         subject_type=decision.subject_type, subject_hash=decision.subject_hash,
         action=decision.action, reason=decision.reason, document=stored,
         signature=approval.signature, at=_time(decision.at), stored_at=now))
-
-
-def _workflow_study(session: Session, decision, before: list[db.Workflow]) -> str:
-    """The study a node's decision on a workflow is about. The node names the workflow by
-    its digest and by its own id for it, not by study, and one workflow can be in several
-    studies: a decision under an id the node used before goes to the same study, and one
-    under a new id to the oldest study the node has not decided it for."""
-    earlier = session.scalars(select(db.Decision).where(
-        db.Decision.node == decision.node, db.Decision.subject_type == "workflow_version",
-        db.Decision.subject_hash == decision.subject_hash)).all()
-    for row in earlier:
-        if _loaded(row.document)["subject_id"] == decision.subject_id:
-            return row.study_id
-    decided = {row.study_id for row in earlier}
-    return next((row.study_id for row in before if row.study_id not in decided),
-                before[-1].study_id)
 
 
 def statement(session: Session, study_id: str, key, minutes: int, now: datetime) -> dict:

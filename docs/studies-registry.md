@@ -95,7 +95,7 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
 - **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
 - **Acceptances:** by the member themselves, signed with the key they joined with, for that version's digest, with one sealed token for each node it names, if any. Tokens and licences only for nodes the version names. A later one replaces an earlier one. None after the study ends.
-- **Decisions:** signed by a node on the site list, about a version or a workflow that names that node. The same `decision_id` with other content is refused.
+- **Decisions:** signed by a node on the site list, about a version that names that node, or about a workflow of such a version. A decision on a workflow names that version by its digest (`study_digest`), because the same workflow can be in several studies. The same `decision_id` with other content is refused.
 
 ## Settings
 
@@ -105,7 +105,7 @@ Every variable starts with `STUDIES_`. `.env.example` lists them. Secrets come f
 
 ```bash
 cd hub
-pip install -r requirements.txt -r studies/requirements.txt
+pip install -r requirements.txt -r studies/requirements.txt httpx2
 python -m unittest tests.test_studies
 ```
 

@@ -186,8 +186,10 @@ class Node:
     def fingerprint(self):
         return "sha256:" + hashlib.sha256(self.recipient.encode()).hexdigest()
 
-    def decide(self, decision_id, subject_hash, *, action="approve", subject="study_version",
+    def decide(self, decision_id, subject_hash, *, action="approve", study=None,
                reason=None, at=None, key=None):
+        """On a version, or on a workflow of the version whose digest is `study`."""
+        subject = "workflow_version" if study else "study_version"
         decision = {
             "schema": documents.DECISION_SCHEMA, "node": self.name, "subject_type": subject,
             "subject_id": str(decision_id), "subject_hash": subject_hash, "action": action,
@@ -196,6 +198,8 @@ class Node:
         }
         if subject == "study_version" and action == "approve":
             decision["dac_confirmed"] = True
+        if study:
+            decision["study_digest"] = study
         signature = b64url((key or self.signing).sign(documents.canonical(decision)))
         return {"decision_id": decision_id, "decision": decision, "signature": signature}
 
@@ -635,7 +639,8 @@ class StudiesTest(unittest.TestCase):
             (self.a.decide(7, digest, key=self.b.signing), 422, "not signed with the node's key"),
             (Node("silo-c").decide(1, digest), 422, "silo-c is not on the site list"),
             (self.a.decide(9, "sha256:" + "5" * 64), 404, "no version with this digest"),
-            (self.a.decide(9, digest, subject="workflow_version"), 404, "no workflow"),
+            (self.a.decide(9, "sha256:" + "5" * 64, study=digest), 404, "no workflow"),
+            (self.a.decide(9, digest, study="sha256:" + "5" * 64), 404, "no version with this digest"),
         ):
             with self.subTest(message):
                 answer = self.internal.post(INTERNAL + "/decisions", json=body)
@@ -673,20 +678,22 @@ class StudiesTest(unittest.TestCase):
                                  {"study_version": 1, "workflow": self.WORKFLOW}, 201).json()["digest"]
         self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, first_digest))
         self.internal.post(INTERNAL + "/decisions", json=self.a.decide(2, second_digest))
-        # The node's own ids for the workflow: 11 in the first study, 12 in the second.
-        approve = self.a.decide(3, workflow, subject="workflow_version")
-        approve["decision"]["subject_id"] = "11"
-        approve["signature"] = b64url(self.a.signing.sign(documents.canonical(approve["decision"])))
+        # The newer study first: the decision says which one it is for.
+        approve = self.a.decide(3, workflow, study=second_digest)
         self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=approve).status_code, 204)
-        self.assertEqual(pending(), [(second, "workflow")])
-        self.assertEqual((workflows(first), workflows(second)), (["approved", "pending"], ["pending", "pending"]))
-        for decision_id, subject_id, action in ((4, "12", "approve"), (5, "11", "withdraw")):
-            body = self.a.decide(decision_id, workflow, subject="workflow_version", action=action)
-            body["decision"]["subject_id"] = subject_id
-            body["signature"] = b64url(self.a.signing.sign(documents.canonical(body["decision"])))
+        self.assertEqual(pending(), [(first, "workflow")])
+        self.assertEqual((workflows(first), workflows(second)), (["pending", "pending"], ["approved", "pending"]))
+        for decision_id, study, action in ((4, first_digest, "approve"), (5, second_digest, "withdraw")):
+            body = self.a.decide(decision_id, workflow, study=study, action=action)
             self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=body).status_code, 204)
         self.assertEqual(pending(), [])
-        self.assertEqual((workflows(first), workflows(second)), (["withdrawn", "pending"], ["approved", "pending"]))
+        self.assertEqual((workflows(first), workflows(second)), (["approved", "pending"], ["withdrawn", "pending"]))
+        nameless = self.a.decide(6, workflow, study=first_digest)
+        del nameless["decision"]["study_digest"]
+        nameless["signature"] = b64url(self.a.signing.sign(documents.canonical(nameless["decision"])))
+        answer = self.internal.post(INTERNAL + "/decisions", json=nameless)
+        self.assertEqual(answer.status_code, 422)
+        self.assertIn("study_digest", answer.text)
 
     def test_with_no_site_list_in_date_no_decision_is_taken(self):
         study_id, v1, digest = self.study()
