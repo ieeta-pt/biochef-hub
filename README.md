@@ -181,6 +181,41 @@ python hub.py monitor-registry \
 
 The command checks the published catalog, packages, tags, signatures, and configured network constraints. A JSON report can be generated using `--report`.
 
+### Copying the tools to another registry
+
+Copy the signed catalog and every tool it lists, with their signatures and attestations, to another registry:
+
+```bash
+python hub.py mirror \
+    --from registry.biochef.app \
+    --to <registry-url> \
+    --catalog-public-jwk path/to/catalog-public.jwk
+```
+
+For a registry with no way out to the internet, go through a tar:
+
+```bash
+python hub.py mirror --from registry.biochef.app --to tools.tar --catalog-public-jwk path/to/catalog-public.jwk
+python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-public-jwk path/to/catalog-public.jwk
+```
+
+- Nothing is signed again. Every digest and signature is the one the publisher made. The catalog's signature is checked before anything is copied, and every file against its digest on the way.
+- The catalog is written last, so a copy that stops half way leaves the registry with the catalog it had. Running the command again copies only what is missing. An older catalog never replaces a newer one.
+- Between two registries, a file that several tools share is read once and linked to each of them. A registry that cannot link gets it once per tool.
+- The catalog names the registry it was published for, and agents refuse it from any other name. A copy has to be reachable under that name, for example through the DNS of the private network it is in.
+- Give the copy a certificate that its readers trust. Agents can read a registry over plain HTTP, but Cosign finds no signatures there except on `localhost`.
+- Both registries are used without credentials, and what `~/.netrc` has for them is not sent. The proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and the CA file in `REQUESTS_CA_BUNDLE` are followed.
+
+**When the catalog key changes.** This is for a new signing key, not for a new catalog. `mirror` never writes over a catalog signed with another key, so the registry is emptied and loaded again:
+
+1. Give the agent the new key, in `BIOCHEF_CATALOG_PUBLIC_JWK` or with a version that has it built in, and restart it.
+2. Empty the registry, for example by starting it on a new volume.
+3. Load a new tar, or copy again, with the new key in `--catalog-public-jwk`.
+
+From step 1 to the end of step 3 the agent finds no catalog it accepts, so it refuses every tool. The new catalog's `sequence` has to go on from the old one's: an agent refuses one lower than it has accepted before, whatever key signed it.
+
+`infra/docker/dockerfile/hub.Dockerfile` builds an image with `hub.py` for the commands that only talk to registries, such as this one.
+
 ### Execution benchmarks
 
 Execution benchmarks are defined through YAML configuration files, which specify the tool, input datasets, execution environments, and benchmark parameters. A configuration template can be generated for any supported tool using:
