@@ -201,6 +201,7 @@ python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-p
 
 - Nothing is signed again. Every digest and signature is the one the publisher made. The catalog's signature is checked before anything is copied, and every file against its digest on the way.
 - The catalog is written last, so a copy that stops half way leaves the registry with the catalog it had. Running the command again copies only what is missing. An older catalog never replaces a newer one.
+- Between two registries, a file that several tools share is read once and linked to each of them. A registry that cannot link gets it once per tool.
 - The catalog names the registry it was published for, and agents refuse it from any other name. A copy has to be reachable under that name, for example through the DNS of the private network it is in.
 - Give the copy a certificate that its readers trust. Agents can read a registry over plain HTTP, but Cosign finds no signatures there except on `localhost`.
 - Both registries are used without credentials, and what `~/.netrc` has for them is not sent. The proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and the CA file in `REQUESTS_CA_BUNDLE` are followed.

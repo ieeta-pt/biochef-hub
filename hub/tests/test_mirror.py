@@ -12,6 +12,7 @@ import ssl
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,10 +48,11 @@ class FakeRegistry:
     """The part of the distribution API the command uses, with the one rule that
     matters here: a manifest is refused until everything it names is there."""
 
-    def __init__(self, referrers_api=False, blobs_at=None, tls=None):
+    def __init__(self, referrers_api=False, blobs_at=None, tls=None, links=True):
         self.blobs, self.manifests, self.tags, self.writes = {}, {}, {}, []
         self.referrers_api, self.closed, self.fail_on = referrers_api, False, None
-        self.blobs_at, self.asked, self.credentials = blobs_at, 0, set()
+        self.blobs_at, self.asked, self.credentials = blobs_at, False, set()
+        self.links, self.read, self.started, self.delay = links, [], [], 0
         registry = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -70,7 +72,7 @@ class FakeRegistry:
 
             def handle_any(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                registry.asked += 1
+                registry.asked = True
                 registry.credentials.add(self.headers.get("Authorization"))
                 registry.serve(self, self.command, urlsplit(self.path), body)
 
@@ -100,6 +102,13 @@ class FakeRegistry:
             return request.answer(200, json.dumps({
                 "schemaVersion": 2, "mediaType": OCI_INDEX_MEDIA_TYPE, "manifests": found}).encode())
         if method == "POST":
+            wanted = parse_qs(url.query)
+            origin, digest = (wanted.get(name, [None])[0] for name in ("from", "mount"))
+            if self.links and (origin, digest) in self.blobs:
+                self.blobs[repository, digest] = self.blobs[origin, digest]
+                self.writes.append((repository, digest))
+                return request.answer(201)
+            self.started.append(repository)
             return request.answer(202, Location=f"/v2/{repository}/blobs/uploads/1?state=x")
         if method == "PUT" and kind == "blobs":
             digest = parse_qs(url.query)["digest"][0]
@@ -123,6 +132,9 @@ class FakeRegistry:
             if self.blobs_at:
                 return request.answer(307, Location=f"{self.blobs_at}{url.path}")
             data = self.blobs.get((repository, reference))
+            if method == "GET":
+                self.read.append(reference)
+                time.sleep(self.delay)
             return request.answer(200, data) if data is not None else request.answer(404)
         digest = reference if reference.startswith("sha256:") else self.tags.get((repository, reference))
         found = self.manifests.get((repository, digest))
@@ -235,6 +247,27 @@ class MirrorTest(unittest.TestCase):
             names = archive.getnames()
         self.assertEqual(len(names), len(set(names)))
         self.assertIn("oci-layout", names)
+
+    def test_a_file_that_tools_share_is_read_once_and_linked(self):
+        source, tools = self.registry(), [f"a.{number}" for number in range(6)]
+        self.publish(source, sequence=2, tools=tools)
+        source.delay = 0.02  # so that the workers all want the same file at the same time
+        for links, reads in ((True, 1), (False, len(tools))):
+            with self.subTest(links=links):
+                target = self.registry(links=links)
+                source.read.clear()
+                summary = self.copy(source.address, target.address)
+                self.assertEqual((target.blobs, target.manifests, target.tags),
+                                 (source.blobs, source.manifests, source.tags))
+                self.assertEqual(source.read.count(sha256(b"shared licence")), reads)
+                self.assertEqual(len(target.started), summary.blobs)
+        self.assertEqual(summary.blobs, len(source.blobs))
+
+    def test_a_shared_file_that_fails_stops_the_copy(self):
+        self.target.fail_on = sha256(b"shared licence")
+        with self.assertRaisesRegex(MirrorError, "HTTP 400"):
+            self.copy(self.source.address, self.target.address)
+        self.assertNotIn((INDEX, "latest"), self.target.tags)
 
     def test_a_second_copy_writes_nothing(self):
         self.copy(self.source.address, self.target.address)
@@ -389,7 +422,7 @@ class MirrorTest(unittest.TestCase):
         with mock.patch.dict(os.environ, {"http_proxy": f"http://{proxy.address}", "no_proxy": "127.0.0.1"}):
             self.copy(front.address, self.target.address)
             self.assert_same(self.target)
-            self.assertEqual((proxy.writes, front.asked > 0, proxy.asked > 0), ([], True, True))
+            self.assertEqual((proxy.writes, front.asked, proxy.asked), ([], True, True))
 
             proxy.blobs_at, other = f"http://{self.source.address}", self.registry()
             self.copy("http://registry.example.org", other.address)

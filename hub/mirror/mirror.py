@@ -18,6 +18,7 @@ import os
 import tarfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -142,6 +143,9 @@ class Registry:
         retry = Retry(total=5, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504),
                       allowed_methods=("GET", "HEAD"), raise_on_status=False)
         self.session.mount(self.base, HTTPAdapter(max_retries=retry, pool_maxsize=workers))
+        self.holders: dict[str, str] = {}  # a repository that has each blob, as this copy found out
+        self.turns: dict[str, threading.Lock] = {}
+        self.uploads: dict[tuple[str, str], requests.Response] = {}
 
     def _call(self, method: str, url: str, expected: tuple[int, ...], what: str, **kwargs) -> requests.Response:
         try:
@@ -182,19 +186,38 @@ class Registry:
                               f"looking for {repository}:{reference}", headers={"Accept": MANIFEST_ACCEPT})
         return response.status_code == 200 and response.headers.get("Docker-Content-Digest") == digest
 
+    def turn(self, digest: str) -> Any:
+        """Held until some repository has the blob: tools share files, so the first
+        worker to need one brings it, and the others wait and link it."""
+        return nullcontext() if digest in self.holders else self.turns.setdefault(digest, threading.Lock())
+
     def wants_blob(self, repository: str, digest: str) -> bool:
-        return self._call("HEAD", f"/v2/{repository}/blobs/{digest}", (200, 404),
-                          f"looking for {repository}@{digest}").status_code == 404
+        """False when the repository has the blob, or could link it from another one."""
+        if self._call("HEAD", f"/v2/{repository}/blobs/{digest}", (200, 404),
+                      f"looking for {repository}@{digest}").status_code == 404:
+            holder = self.holders.get(digest)
+            if holder is None:
+                return True
+            answer = self._call("POST", f"/v2/{repository}/blobs/uploads/?mount={digest}&from={holder}",
+                                (201, 202), f"linking {repository}@{digest}")
+            if answer.status_code == 202:
+                # It does not link, and has started an upload for put_blob instead.
+                self.uploads[repository, digest] = answer
+                return True
+        self.holders.setdefault(digest, repository)
+        return False
 
     def put_blob(self, repository: str, digest: str, data: bytes) -> None:
         what = f"writing {repository}@{digest}"
-        started = self._call("POST", f"/v2/{repository}/blobs/uploads/", (202,), what)
+        started = (self.uploads.pop((repository, digest), None)
+                   or self._call("POST", f"/v2/{repository}/blobs/uploads/", (202,), what))
         location = started.headers.get("Location")
         if not location:
             raise MirrorError(f"{self.name}: {what}: the registry did not say where to upload")
         separator = "&" if urlsplit(location).query else "?"
         self._call("PUT", f"{location}{separator}digest={digest}", (201,), what, data=data,
                    headers={"Content-Type": "application/octet-stream"})
+        self.holders.setdefault(digest, repository)
 
     def put_manifest(self, repository: str, reference: str, manifest: Manifest) -> None:
         self._call("PUT", f"/v2/{repository}/manifests/{reference}", (201,),
@@ -281,6 +304,9 @@ class TarWriter:
         with self.lock:
             return (digest in self.written if is_sha256_digest(reference)
                     else self.references.get(f"{repository}:{reference}", {}).get("digest") == digest)
+
+    def turn(self, digest: str) -> Any:
+        return nullcontext()
 
     def wants_blob(self, repository: str, digest: str) -> bool:
         """Once per digest: tools share files, and whoever asks first brings it.
@@ -372,10 +398,11 @@ def _copy_manifest(source: Any, target: Any, repository: str, digest: str, summa
     for descriptor in [document.get("config"), *(document.get("layers") or [])]:
         if not descriptor:
             continue
-        if target.wants_blob(repository, descriptor.get("digest")):
-            data = _checked_blob(source, repository, descriptor.get("digest"))
-            target.put_blob(repository, descriptor["digest"], data)
-            summary.add(blobs=1, size=len(data))
+        with target.turn(descriptor.get("digest")):
+            if target.wants_blob(repository, descriptor.get("digest")):
+                data = _checked_blob(source, repository, descriptor.get("digest"))
+                target.put_blob(repository, descriptor["digest"], data)
+                summary.add(blobs=1, size=len(data))
     target.put_manifest(repository, digest, manifest)
     summary.add(manifests=1, size=len(manifest.raw))
     return manifest
