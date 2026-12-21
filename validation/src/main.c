@@ -4,30 +4,31 @@
 
 #include "validators_generated.h"
 
-#define KiB(n) ((n) << 10)
-#define MiB(n) ((n) << 20)
-#define GiB(n) ((n) << 30)
+int validate(const char *filename) {
+    FILE *file = fopen(filename, "rb");
+    if (!file) {
+        perror(filename);
+        return 1;
+    }
 
-// NOTE: ask if we are supposed to test the entire file
-#define MAX_READ GiB(1)
+    fseek(file, 0, SEEK_END);
+    long size = ftell(file);
 
-int validate() {
-    char *buffer = malloc(MAX_READ);
-    if (!buffer) return 1;
-
-    // NOTE: ask about input vs file
-    size_t bytes_read = fread(buffer, 1, MAX_READ, stdin);
+    if (size < 0) {
+        perror("ftell");
+        fclose(file);
+        return 1;
+    }
 
     for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
-        struct Validator validator = validators[i];
+        rewind(file);
 
-        if (validator.validate(buffer, bytes_read)) {
-            printf("%s\n", validator.name);
+        if (validators[i].validate(file, (size_t)size)) {
+            printf("%s\n", validators[i].name);
         }
     }
 
-    free(buffer);
-
+    fclose(file);
     return 0;
 }
 
@@ -36,7 +37,12 @@ int main(int argc, char **argv)
     const char *command = (argc > 1) ? argv[1] : "validate";
 
     if (strcmp(command, "validate") == 0) {
-        int validation_status = validate();
+        if (argc < 3) {
+            fprintf(stderr, "usage: %s validate <file>\n", argv[0]);
+            return 1;
+        }
+
+        int validation_status = validate(argv[2]);
 
         if (validation_status != 0) {
             fprintf(stderr, "error while validating\n");
@@ -58,7 +64,7 @@ int main(int argc, char **argv)
         int found = 0;
         for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
             if (strcmp(argv[2], validators[i].name) == 0) {
-                fwrite(validators[i].example, 1, validators[i].example_len, stdout);
+                fwrite(validators[i].examples[0].data, 1, validators[i].examples[0].size, stdout);
                 found = 1;
                 break;
             }

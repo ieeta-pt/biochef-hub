@@ -1,24 +1,28 @@
+#include "multi_fasta.h"
+
 #include "fasta.h"
 
-int validate_multi_fasta(char *content, int size)
+int validate_multi_fasta(FILE *file, size_t size)
 {
-    if (!content || size == 0) return 0;
+    if (!file || size == 0) return 0;
 
-    int start = 0;
+    size_t start = 0;
 
     while (start < size)
     {
-        if (content[start] != '>') return 0;
+        if (fgetc(file) != '>') return 0;
 
-        int end = start + 1;
+        size_t end = start + 1;
 
-        while (end < size && content[end] != '>')
+        while (end < size && (fgetc(file)) != '>')
             end++;
 
-        if (!validate_fasta(content + start, end - start))
-            return 0;
+        if (fseek(file, (long)start, SEEK_SET) != 0) return 0;
+        
+        if (!validate_fasta(file, end - start)) return 0;
 
         start = end;
+        if (fseek(file, (long)start, SEEK_SET) != 0) return 0;
     }
 
     return 1;

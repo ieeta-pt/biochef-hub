@@ -1,4 +1,4 @@
-#include <stdio.h>
+#include "fastq.h"
 
 int _is_valid_fastq_sequence_char(char c)
 {
@@ -12,73 +12,87 @@ int _is_valid_fastq_quality_char(char c)
     return (c >= 0x21 && c <= 0x7e);
 }
 
-int validate_fastq(char *content, int size)
+int validate_fastq(FILE *file, size_t size)
 {
-    if (!content || size == 0) return 0;
-    int index = 0;
+    if (!file || size == 0) return 0;
+
+    size_t index = 0;
+    int c;
 
     int num_lines = 1;
-    while (index++ < size)
+    while (index < size)
     {
-        // don't count a newline at the end as an extra line
-        if(content[index] == '\n' && index + 1 != size) {
+        c = fgetc(file);
+        index++;
+
+        if (c == '\n' && index < size)
             num_lines++;
-        }
     }
 
     // each sequence must be exactly 4 lines
     if (num_lines % 4 != 0) return 0;
-    int num_sequences = num_lines / 4;
+
+    // return to the beginning
+    if (fseek(file, -(long)size, SEEK_CUR) != 0) return 0;
 
     index = 0;
-    for(int current_sequence = 0; current_sequence < num_sequences; current_sequence++)
+    while (index < size)
     {
-        if (content[index++] != '@') return 0;
-
-        // validate header
-        int header_length = 0;
-        while (index < size && content[index] != '\n')
+        // Validate header
+        if (fgetc(file) != '@') return 0;
+        index++;
+        
+        size_t header_length = 0;
+        while (index < size)
         {
+            c = fgetc(file);
             index++;
+
+            if (c == '\n') break;
             header_length++;
         }
-        if (header_length == 0) return 0;
-        if (content[index++] != '\n') return 0;
+        if (header_length == 0 || c != '\n') return 0;
 
         // validate sequence
-        int sequence_length = 0;
-        while (index < size && content[index] != '\n')
+        size_t sequence_length = 0;
+        while (index < size)
         {
-            char c = content[index++];
+            c = fgetc(file);
+            index++;
+
+            if (c == '\n') break;
             if (!_is_valid_fastq_sequence_char(c)) return 0;
             sequence_length++;
         }
-        if (sequence_length == 0) return 0;
-        if (content[index++] != '\n') return 0;
+        if (sequence_length == 0 || c != '\n') return 0;
 
-        // validate + line
-        if (content[index++] != '+') return 0;
-        while (index < size && content[index] != '\n')
+        // validate separator line
+        if (index >= size || fgetc(file) != '+') return 0;
+        index++;
+
+        while (index < size)
         {
+            c = fgetc(file);
             index++;
+
+            if (c == '\n') break;
         }
-        if (content[index++] != '\n') return 0;
+        if (c != '\n') return 0;
 
         // validate quality
-        int quality_length = 0;
-        while (index < size && content[index] != '\n')
+        size_t quality_length = 0;
+        while (index < size)
         {
-            char c = content[index++];
+            c = fgetc(file);
+            index++;
+
+            if (c == '\n') break;
             if (!_is_valid_fastq_quality_char(c)) return 0;
             quality_length++;
         }
-        if (quality_length == 0) return 0;
-
-        // sequences must be the same length
-        if (quality_length != sequence_length) return 0;
-
-        // skip the \n if there is still more sequences
-        if (current_sequence + 1 != num_sequences && content[index++] != '\n') return 0;
+        // Quality length must match sequence length
+        if (quality_length == 0 || quality_length != sequence_length)
+            return 0;
     }
 
     return 1;

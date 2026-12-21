@@ -1,1 +1,3 @@
-int validate_fastq(char *content, int size);
+#include "stdio.h"
+
+int validate_fastq(FILE *file, size_t size);

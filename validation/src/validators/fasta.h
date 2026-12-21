@@ -1,1 +1,3 @@
-int validate_fasta(char *content, int size);
+#include "stdio.h"
+
+int validate_fasta(FILE *file, size_t size);

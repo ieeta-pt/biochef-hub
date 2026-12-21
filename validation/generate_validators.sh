@@ -2,14 +2,19 @@ VALIDATOR_DIR="src/validators"
 EXAMPLES_DIR="examples"
 LIST="validators.list"
 OUTPUT="src/validators_generated.h"
+EXAMPLES_OUTPUT="src/validators_examples_generated.h"
 
 cat > "$OUTPUT" << 'EOF'
 #ifndef VALIDATORS_GENERATED_H
 #define VALIDATORS_GENERATED_H
 
+#include <stddef.h>
+
+#include "validators_examples_generated.h"
+
 EOF
 
-# generate includes
+# Generate includes
 while IFS=';' read -r name _ || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     echo "#include \"validators/$name.h\"" >> "$OUTPUT"
@@ -17,33 +22,77 @@ done < "$LIST"
 
 echo "" >> "$OUTPUT"
 
-# NOTE: ask if we should embed the examples like im doing
-# generate examples
-while IFS=';' read -r name _ _ example || [[ -n "$name" ]]; do
+# Embed examples
+cat > "$EXAMPLES_OUTPUT" << 'EOF'
+#ifndef VALIDATORS_EXAMPLES_GENERATED_H
+#define VALIDATORS_EXAMPLES_GENERATED_H
+
+EOF
+
+while IFS=';' read -r name _ _ || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
-    xxd -i -n "${name}_example" "$EXAMPLES_DIR/$example" >> "$OUTPUT"
-    echo "" >> "$OUTPUT"
+
+    for example in "$EXAMPLES_DIR/$name"/*; do
+        [[ -f "$example" ]] || continue
+
+        filename=$(basename "$example")
+        filename="${filename%.*}"
+
+        xxd -i -n "${name}_example_${filename}" "$example" >> "$EXAMPLES_OUTPUT"
+        echo "" >> "$EXAMPLES_OUTPUT"
+    done
 done < "$LIST"
 
+echo "#endif" >> "$EXAMPLES_OUTPUT"
+
+# Struct definitions
 cat >> "$OUTPUT" << 'EOF'
 enum ValidatorType {
     VALIDATOR_TEXT,
     VALIDATOR_BINARY
 };
 
-struct Validator {
+struct ValidatorExample {
     const char *name;
-    int (*validate)(char *, int);
-    enum ValidatorType data_type;
-    const unsigned char *example;
-    size_t example_len;
+    const unsigned char *data;
+    size_t size;
 };
 
+struct Validator {
+    const char *name;
+    int (*validate)(FILE*, size_t);
+    enum ValidatorType data_type;
+    const struct ValidatorExample *examples;
+    size_t example_count;
+};
+
+EOF
+
+# Generate example lists
+while IFS=';' read -r name _ _ || [[ -n "$name" ]]; do
+    [[ -z "$name" || "$name" == \#* ]] && continue
+
+    echo "static const struct ValidatorExample ${name}_examples[] = {" >> "$OUTPUT"
+
+    for example in "$EXAMPLES_DIR/$name"/*; do
+        [[ -f "$example" ]] || continue
+
+        filename=$(basename "$example")
+        filename="${filename%.*}"
+
+        echo "    {\"$filename\", ${name}_example_${filename}, sizeof(${name}_example_${filename})}," >> "$OUTPUT"
+    done
+
+    echo "};" >> "$OUTPUT"
+    echo "" >> "$OUTPUT"
+done < "$LIST"
+
+# Generate validator entries
+cat >> "$OUTPUT" << 'EOF'
 static struct Validator validators[] = {
 EOF
 
-# Generate validator entries
-while IFS=';' read -r name display_name type example || [[ -n "$name" ]]; do
+while IFS=';' read -r name display_name type || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
 
     case "$type" in
@@ -55,7 +104,7 @@ while IFS=';' read -r name display_name type example || [[ -n "$name" ]]; do
             ;;
     esac
 
-    echo "    {\"$display_name\", validate_$name, $ctype, ${name}_example, sizeof(${name}_example)}," >> "$OUTPUT"
+    echo "    {\"$display_name\", validate_$name, $ctype, ${name}_examples, sizeof(${name}_examples) / sizeof(${name}_examples[0])}," >> "$OUTPUT"
 done < "$LIST"
 
 cat >> "$OUTPUT" << 'EOF'

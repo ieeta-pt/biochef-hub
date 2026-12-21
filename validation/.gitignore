@@ -1,4 +1,5 @@
 src/validators_generated.h
+src/validators_examples_generated.h
 
 validator
 *.js

@@ -1,3 +1,5 @@
+#include "fasta.h"
+
 int _is_valid_fasta_sequence_char(char c)
 {
     return (c >= 'A' && c <= 'Z') ||
@@ -5,29 +7,29 @@ int _is_valid_fasta_sequence_char(char c)
            c == '*' || c == '.' || c == '-';
 }
 
-int validate_fasta(char *content, int size)
+int validate_fasta(FILE *file, size_t size)
 {
-    if (!content || size == 0) return 0;
+    if (!file || size == 0) return 0;
 
-    int index = 0;
-    if (content[index++] != '>') return 0;
+    size_t index = 0;
 
-    int header_length = 0;
-    while (index < size && content[index] != '\n')
+    if (fgetc(file) != '>') return 0;
+    index++;
+
+    size_t header_length = 0;
+    while (index++ < size) 
     {
+        if (fgetc(file) == '\n') break;
         header_length++;
-        index++;
     }
     if (header_length == 0) return 0;
 
-    if (index < size && content[index] == '\n') index++;
-
-    while (index < size)
+    while (index++ < size)
     {
-        char c = content[index++];
-        if (c == '\n') continue;
+        int c = fgetc(file);
 
-        if (c == '>') return 0; // fasta != multi-fasta
+        if (c == '\n') continue;
+        if (c == '>') return 0;
         if (!_is_valid_fasta_sequence_char(c)) return 0;
     }
 
