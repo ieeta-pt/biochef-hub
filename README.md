@@ -301,6 +301,18 @@ python hub.py benchmark compare-outputs \
 
 The comparison reports are saved in the `reports/` directory.
 
+## Studies registry
+
+The studies registry keeps every study from its draft to its nodes' signed decisions. Members use it from the editor with their LS Login ID token, and the coordinator, known by its client certificate, reads it to pass each node its documents and passes the nodes' decisions back. It is a service, apart from `hub.py`: two APIs from one image, sharing one Postgres database.
+
+```bash
+docker build -f infra/docker/dockerfile/studies.Dockerfile -t biochef-studies .
+docker run --env-file .env -p 8081:8081 biochef-studies internal   # the coordinator's, and the database's migrations
+docker run --env-file .env -p 8080:8080 biochef-studies members    # the editor's
+```
+
+Its routes, documents, checks and tests are in [docs/studies-registry.md](docs/studies-registry.md), and its settings in `.env.example`.
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

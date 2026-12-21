@@ -1,0 +1,14 @@
+# The studies registry's service, apart from hub.py's tools. Versions as in
+# biochef-coordinator's uv.lock, which runs on the same stack.
+alembic==1.18.4
+cryptography==49.0.0
+fastapi==0.162.0
+jsonschema==4.25.1
+psycopg[binary]==3.3.7
+pydantic==2.14.2
+pydantic-settings==2.16.2
+pyjwt[crypto]==2.15.1
+requests==2.32.5
+rfc8785==0.1.4
+sqlalchemy==2.1.6
+uvicorn[standard]==0.54.0
