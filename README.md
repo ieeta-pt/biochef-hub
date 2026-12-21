@@ -203,7 +203,7 @@ python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-p
 - The catalog is written last, so a copy that stops half way leaves the registry with the catalog it had. Running the command again copies only what is missing. An older catalog never replaces a newer one.
 - The catalog names the registry it was published for, and agents refuse it from any other name. A copy has to be reachable under that name, for example through the DNS of the private network it is in.
 - Give the copy a certificate that its readers trust. Agents can read a registry over plain HTTP, but Cosign finds no signatures there except on `localhost`.
-- Both registries are used without credentials.
+- Both registries are used without credentials, and what `~/.netrc` has for them is not sent. The proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and the CA file in `REQUESTS_CA_BUNDLE` are followed.
 
 `infra/docker/dockerfile/hub.Dockerfile` builds an image with `hub.py` for the commands that only talk to registries, such as this one.
 

@@ -4,17 +4,25 @@ Run from hub/: python -m unittest tests.test_mirror
 """
 
 import hashlib
+import ipaddress
 import json
+import os
 import re
+import ssl
 import tarfile
 import tempfile
 import threading
 import unittest
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from requests.adapters import HTTPAdapter
 
 from catalog.generate import (
     CATALOG_MEDIA_TYPE,
@@ -39,9 +47,10 @@ class FakeRegistry:
     """The part of the distribution API the command uses, with the one rule that
     matters here: a manifest is refused until everything it names is there."""
 
-    def __init__(self, referrers_api=False):
+    def __init__(self, referrers_api=False, blobs_at=None, tls=None):
         self.blobs, self.manifests, self.tags, self.writes = {}, {}, {}, []
         self.referrers_api, self.closed, self.fail_on = referrers_api, False, None
+        self.blobs_at, self.asked, self.credentials = blobs_at, 0, set()
         registry = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -61,11 +70,15 @@ class FakeRegistry:
 
             def handle_any(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                registry.asked += 1
+                registry.credentials.add(self.headers.get("Authorization"))
                 registry.serve(self, self.command, urlsplit(self.path), body)
 
             do_GET = do_HEAD = do_POST = do_PUT = handle_any
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        if tls:
+            self.server.socket = tls.wrap_socket(self.server.socket, server_side=True)
         self.address = f"127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
@@ -107,6 +120,8 @@ class FakeRegistry:
             self.writes.append((repository, reference))
             return request.answer(201)
         if kind == "blobs":
+            if self.blobs_at:
+                return request.answer(307, Location=f"{self.blobs_at}{url.path}")
             data = self.blobs.get((repository, reference))
             return request.answer(200, data) if data is not None else request.answer(404)
         digest = reference if reference.startswith("sha256:") else self.tags.get((repository, reference))
@@ -355,6 +370,52 @@ class MirrorTest(unittest.TestCase):
         for address in ("ftp://registry.example.org", "https://", "registry.example.org/tools"):
             with self.subTest(address), self.assertRaisesRegex(MirrorError, "is not a registry address"):
                 Registry(address)
+
+    def test_what_netrc_has_for_a_registry_is_never_sent(self):
+        (self.folder / ".netrc").write_text("machine 127.0.0.1 login someone password secret\n")
+        source = self.registry(blobs_at=f"http://{self.source.address}")
+        source.manifests, source.tags = self.source.manifests, self.source.tags
+        with mock.patch.dict(os.environ, {"NETRC": str(self.folder / ".netrc")}):
+            self.copy(source.address, self.target.address)
+        self.assert_same(self.target)
+        for registry in (source, self.source, self.target):
+            self.assertEqual(registry.credentials, {None})
+
+    def test_proxies_are_used_as_the_environment_says_on_redirects_too(self):
+        proxy, front = self.registry(), self.registry(blobs_at="http://blobs.example.org")
+        for registry in (proxy, front):
+            registry.manifests, registry.tags = self.source.manifests, self.source.tags
+        proxy.blobs = self.source.blobs
+        with mock.patch.dict(os.environ, {"http_proxy": f"http://{proxy.address}", "no_proxy": "127.0.0.1"}):
+            self.copy(front.address, self.target.address)
+            self.assert_same(self.target)
+            self.assertEqual((proxy.writes, front.asked > 0, proxy.asked > 0), ([], True, True))
+
+            proxy.blobs_at, other = f"http://{self.source.address}", self.registry()
+            self.copy("http://registry.example.org", other.address)
+            self.assert_same(other)
+
+    def test_the_ca_file_of_the_environment_is_used(self):
+        certificate = self.folder / "registry.pem"
+        key, name = ec.generate_private_key(ec.SECP256R1()), x509.Name([])
+        now = datetime.now(timezone.utc)
+        certificate.write_bytes(
+            x509.CertificateBuilder().subject_name(name).issuer_name(name).public_key(key.public_key())
+            .serial_number(1).not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=1))
+            .add_extension(x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]), True)
+            .sign(key, hashes.SHA256()).public_bytes(serialization.Encoding.PEM)
+            + key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                serialization.NoEncryption()))
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certificate)
+        address = f"https://{self.registry(tls=tls).address}"
+        for name in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            with self.subTest(name), mock.patch.dict(os.environ, {name: str(certificate)}):
+                self.assertIsNone(Registry(address).manifest(INDEX, "latest"))
+        registry = Registry(address)
+        registry.session.mount(address, HTTPAdapter(max_retries=0))
+        with self.assertRaisesRegex(MirrorError, "certificate verify failed"):
+            registry.manifest(INDEX, "latest")
 
     def test_a_registry_that_wants_credentials_says_so(self):
         self.target.closed = True

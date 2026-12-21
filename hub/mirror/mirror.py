@@ -25,6 +25,7 @@ from urllib.parse import urljoin, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.utils import get_environ_proxies
 from urllib3.util.retry import Retry
 
 from builders.container import is_sha256_digest
@@ -101,6 +102,23 @@ class MirrorSummary:
             self.packages += 1
 
 
+class Session(requests.Session):
+    """Takes the proxies and the CA file from the environment, but no credentials:
+    with trust_env on, requests sends what ~/.netrc has for a host, and again for
+    the host it is redirected to."""
+
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+        self.verify = os.getenv("REQUESTS_CA_BUNDLE") or os.getenv("CURL_CA_BUNDLE") or True
+
+    def merge_environment_settings(self, url, proxies, *settings):
+        return super().merge_environment_settings(url, {**get_environ_proxies(url), **(proxies or {})}, *settings)
+
+    def rebuild_proxies(self, prepared_request, proxies):
+        return super().rebuild_proxies(prepared_request, get_environ_proxies(prepared_request.url))
+
+
 class Registry:
     """A registry read and written without credentials.
 
@@ -118,7 +136,7 @@ class Registry:
             raise MirrorError(f"{address} is not a registry address or a .tar file")
         self.name = parts.netloc
         self.base = f"{parts.scheme}://{parts.netloc}"
-        self.session = requests.Session()
+        self.session = Session()
         # Reads only: an upload that failed half way is started again by running
         # the command again, which skips what is already there.
         retry = Retry(total=5, backoff_factor=1, status_forcelist=(429, 500, 502, 503, 504),
