@@ -1,11 +1,11 @@
-"""Copy the signed catalog, and everything an agent needs to verify the tools it
-lists, to another registry or to a tar.
+"""Copy the signed catalog, everything an agent needs to verify the tools it
+lists, and the signed site list, to another registry or to a tar.
 
 Nothing is signed again and nothing is rebuilt: every manifest and blob is
 written with the bytes the source served, so each digest, signature and
-attestation is the one the publisher made. The catalog's signature is checked
-with the pinned key before anything is copied, and every byte against its digest
-on the way.
+attestation is the one the publisher made. The signatures of the catalog and of
+the site list are checked with their pinned keys before anything is copied, and
+every byte against its digest on the way.
 
 The same walk serves the three uses, because a tar answers the same questions a
 registry does: registry to registry, registry to tar, tar to registry.
@@ -38,6 +38,17 @@ from catalog.generate import (
     _verify_catalog_signature,
 )
 from monitor.registry import MANIFEST_ACCEPT, MonitorError, load_public_jwk
+from sitelist.sitelist import (
+    CHANNEL as SITE_LIST_CHANNEL,
+    SIGNATURE_FILE,
+    SITE_LIST_FILE,
+    SITE_LIST_MEDIA_TYPE,
+    SITE_LIST_REPOSITORY,
+    SITE_LIST_SIGNATURE_MEDIA_TYPE,
+    SiteListError,
+    load_public_key,
+    verify,
+)
 
 
 OCI_INDEX_MEDIA_TYPE = "application/vnd.oci.image.index.v1+json"
@@ -90,6 +101,7 @@ class MirrorSummary:
     manifests: int = 0
     blobs: int = 0
     copied_bytes: int = 0
+    site_list: int | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def add(self, *, manifests: int = 0, blobs: int = 0, size: int = 0) -> None:
@@ -354,24 +366,48 @@ def is_tar(address: str) -> bool:
     return "://" not in address and address.endswith(".tar")
 
 
-def read_signed_catalog(side: Any, repository: str, channel: str, public_key: Any,
-                        public_jwk: dict[str, Any]) -> tuple[Manifest, dict[str, Any]] | None:
-    """The catalog a registry or a tar serves, if it is signed with the pinned key."""
+def _read_signed(side: Any, repository: str, channel: str, what: str,
+                 files: tuple[tuple[str, str], ...]) -> tuple[Manifest, list[bytes]] | None:
+    """A document and its signature, published as two files of one manifest."""
     manifest = side.manifest(repository, channel)
     if manifest is None:
         return None
     layers = {(layer.get("annotations") or {}).get(TITLE): layer
               for layer in manifest.document.get("layers") or []}
     parts = []
-    for title, media_type in (("index.json", CATALOG_MEDIA_TYPE),
-                              ("index.sig.json", CATALOG_SIGNATURE_MEDIA_TYPE)):
+    for title, media_type in files:
         layer = layers.get(title)
         if not layer or layer.get("mediaType") != media_type:
-            raise MirrorError(f"{side.name}: {repository}:{channel} is not a signed catalog")
+            raise MirrorError(f"{side.name}: {repository}:{channel} is not a signed {what}")
         parts.append(_checked_blob(side, repository, layer["digest"]))
+    return manifest, parts
+
+
+def read_signed_catalog(side: Any, repository: str, channel: str, public_key: Any,
+                        public_jwk: dict[str, Any]) -> tuple[Manifest, dict[str, Any]] | None:
+    """The catalog a registry or a tar serves, if it is signed with the pinned key."""
+    found = _read_signed(side, repository, channel, "catalog", (
+        ("index.json", CATALOG_MEDIA_TYPE), ("index.sig.json", CATALOG_SIGNATURE_MEDIA_TYPE)))
+    if found is None:
+        return None
     try:
-        return manifest, _verify_catalog_signature(*parts, public_key, public_jwk)
+        return found[0], _verify_catalog_signature(*found[1], public_key, public_jwk)
     except CatalogError as exc:
+        raise MirrorError(f"{side.name}: {exc}") from exc
+
+
+def read_signed_site_list(side: Any, public_key: Any,
+                          allow_expired: bool = False) -> tuple[Manifest, dict[str, Any]] | None:
+    """The site list a registry or a tar serves, if it is signed with the pinned key."""
+    found = _read_signed(side, SITE_LIST_REPOSITORY, SITE_LIST_CHANNEL, "site list", (
+        (SITE_LIST_FILE, SITE_LIST_MEDIA_TYPE), (SIGNATURE_FILE, SITE_LIST_SIGNATURE_MEDIA_TYPE)))
+    if found is None:
+        return None
+    raw, signature = found[1]
+    try:
+        return found[0], verify(raw, signature.decode("ascii", "replace"), public_key,
+                                allow_expired=allow_expired)
+    except SiteListError as exc:
         raise MirrorError(f"{side.name}: {exc}") from exc
 
 
@@ -445,16 +481,18 @@ def _copy_tagged(source: Any, target: Any, repository: str, digest: str, tags: t
 
 def mirror(source_address: str, target_address: str, public_jwk_path: str | Path,
            package_prefix: str = "biochef-plugins-", channel: str = "latest",
-           workers: int = 8) -> MirrorSummary:
+           workers: int = 8, site_list_key_path: str | Path | None = None) -> MirrorSummary:
     try:
         public_key, public_jwk = load_public_jwk(public_jwk_path)
-    except MonitorError as exc:
+        site_list_key = load_public_key(site_list_key_path) if site_list_key_path else None
+    except (MonitorError, SiteListError) as exc:
         raise MirrorError(str(exc)) from exc
     source = TarReader(source_address) if is_tar(source_address) else Registry(source_address, workers)
     try:
         target = TarWriter(target_address) if is_tar(target_address) else Registry(target_address, workers)
         try:
-            summary = _mirror(source, target, public_key, public_jwk, package_prefix, channel, workers)
+            summary = _mirror(source, target, public_key, public_jwk, package_prefix, channel, workers,
+                              site_list_key)
             target.close()
             return summary
         except BaseException:
@@ -465,7 +503,7 @@ def mirror(source_address: str, target_address: str, public_jwk_path: str | Path
 
 
 def _mirror(source: Any, target: Any, public_key: Any, public_jwk: dict[str, Any],
-            package_prefix: str, channel: str, workers: int) -> MirrorSummary:
+            package_prefix: str, channel: str, workers: int, site_list_key: Any) -> MirrorSummary:
     repository = f"{package_prefix}index"
     found = read_signed_catalog(source, repository, channel, public_key, public_jwk)
     if found is None:
@@ -478,6 +516,7 @@ def _mirror(source: Any, target: Any, public_key: Any, public_jwk: dict[str, Any
     present = read_signed_catalog(target, repository, channel, public_key, public_jwk)
     if present is not None and present[1]["sequence"] > catalog["sequence"]:
         raise MirrorError(f"{target.name} already has a newer catalog, {present[1]['version']}")
+    site_list = _newer_site_list(source, target, site_list_key) if site_list_key else None
 
     def copy(item: tuple[str, dict[str, Any]]) -> None:
         package, entry = item
@@ -499,4 +538,21 @@ def _mirror(source: Any, target: Any, public_key: Any, public_jwk: dict[str, Any
     # The channel goes last: until every tool is there, whoever reads this
     # registry keeps the catalog it had.
     _copy_tagged(source, target, repository, manifest.digest, (catalog["version"], channel), summary)
+    if site_list:
+        listed, document = site_list
+        _copy_manifest(source, target, SITE_LIST_REPOSITORY, listed.digest, summary)
+        for tag in (str(document["version"]), SITE_LIST_CHANNEL):
+            _tag(target, SITE_LIST_REPOSITORY, tag, listed, summary)
+        summary.site_list = document["version"]
     return summary
+
+
+def _newer_site_list(source: Any, target: Any, key: Any) -> tuple[Manifest, dict[str, Any]]:
+    found = read_signed_site_list(source, key)
+    if found is None:
+        raise MirrorError(f"{source.name} has no site list at {SITE_LIST_REPOSITORY}:{SITE_LIST_CHANNEL}")
+    # As with the catalog: agents refuse to go back, and an expired list still counts.
+    present = read_signed_site_list(target, key, allow_expired=True)
+    if present is not None and present[1]["version"] > found[1]["version"]:
+        raise MirrorError(f"{target.name} already has a newer site list, {present[1]['version']}")
+    return found

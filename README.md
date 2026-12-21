@@ -181,6 +181,36 @@ python hub.py monitor-registry \
 
 The command checks the published catalog, packages, tags, signatures, and configured network constraints. A JSON report can be generated using `--report`.
 
+### Site list
+
+The site list says which nodes exist, with the keys of each one. Every node sends one file, which its agent writes (`python -m node.keys export` in [biochef-agent](https://github.com/ieeta-pt/biochef-agent)), and all of them go unchanged in one directory.
+
+Check the files, and print each node's fingerprints as the Node screen of its own agent shows them:
+
+```bash
+python hub.py sitelist check path/to/nodes
+```
+
+Compare the fingerprints with the node's operator over another channel before accepting a file: the check says that a file is well formed, not who sent it. One bad file stops everything, because leaving it out would drop a node from the list.
+
+Make a key for the list once, separate from the catalog's. Agents need the public half (`BIOCHEF_FEDERATION_KEY`):
+
+```bash
+openssl genpkey -algorithm ed25519 -out site-list-private.pem
+openssl pkey -in site-list-private.pem -pubout -out site-list-public.pem
+```
+
+Build the signed list, then publish it:
+
+```bash
+python hub.py sitelist build path/to/nodes --private-key site-list-private.pem --output site-list
+python hub.py sitelist publish site-list --registry <registry-url> --public-key site-list-public.pem
+```
+
+- `build` writes `site-list.json` and `site-list.sig`, the Ed25519 signature of that file's exact bytes in base64url. It reads the key from `--private-key` or `BIOCHEF_SITE_LIST_SIGNING_PRIVATE_KEY`, and needs no registry.
+- `publish` pushes both to `biochef-site-list`, under the list's version and `latest`. It needs the registry's credentials and no signing key, and refuses a list that is not newer than the published one.
+- The version is the time of the build. The list expires after 30 days, or `--days`. Agents keep requests waiting while the list they hold is expired, so build and publish again before that.
+
 ### Copying the tools to another registry
 
 Copy the signed catalog and every tool it lists, with their signatures and attestations, to another registry:
@@ -199,6 +229,7 @@ python hub.py mirror --from registry.biochef.app --to tools.tar --catalog-public
 python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-public-jwk path/to/catalog-public.jwk
 ```
 
+- With `--site-list-public-key`, the site list is copied too, under the same rules: its signature and expiry are checked first, and an older list never replaces a newer one.
 - Nothing is signed again. Every digest and signature is the one the publisher made. The catalog's signature is checked before anything is copied, and every file against its digest on the way.
 - The catalog is written last, so a copy that stops half way leaves the registry with the catalog it had. Running the command again copies only what is missing. An older catalog never replaces a newer one.
 - Between two registries, a file that several tools share is read once and linked to each of them. A registry that cannot link gets it once per tool.
@@ -214,7 +245,7 @@ python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-p
 
 From step 1 to the end of step 3 the agent finds no catalog it accepts, so it refuses every tool. The new catalog's `sequence` has to go on from the old one's: an agent refuses one lower than it has accepted before, whatever key signed it.
 
-`infra/docker/dockerfile/hub.Dockerfile` builds an image with `hub.py` for the commands that only talk to registries, such as this one.
+`infra/docker/dockerfile/hub.Dockerfile` builds an image with `hub.py` for the commands that only talk to registries, such as this one and `sitelist`.
 
 ### Execution benchmarks
 
