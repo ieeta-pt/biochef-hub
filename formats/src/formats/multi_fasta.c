@@ -2,7 +2,7 @@
 
 #include "fasta.h"
 
-int validate_multi_fasta(FILE *file, size_t size)
+int detect_multi_fasta(FILE *file, size_t size)
 {
     if (!file || size == 0) return 0;
 
@@ -19,7 +19,7 @@ int validate_multi_fasta(FILE *file, size_t size)
 
         if (fseek(file, (long)start, SEEK_SET) != 0) return 0;
         
-        if (!validate_fasta(file, end - start)) return 0;
+        if (!detect_fasta(file, end - start)) return 0;
 
         start = end;
         if (fseek(file, (long)start, SEEK_SET) != 0) return 0;

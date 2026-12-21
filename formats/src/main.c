@@ -2,9 +2,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "validators_generated.h"
+#include "formats_generated.h"
 
-int validate(const char *filename) {
+int detect(const char *filename) {
     FILE *file = fopen(filename, "rb");
     if (!file) {
         perror(filename);
@@ -20,11 +20,11 @@ int validate(const char *filename) {
         return 1;
     }
 
-    for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
+    for (size_t i = 0; i < FORMAT_COUNT; i++) {
         rewind(file);
 
-        if (validators[i].validate(file, (size_t)size)) {
-            printf("%s\n", validators[i].name);
+        if (formats[i].detect(file, (size_t)size)) {
+            printf("%s\n", formats[i].name);
         }
     }
 
@@ -34,25 +34,25 @@ int validate(const char *filename) {
 
 int main(int argc, char **argv)
 {
-    const char *command = (argc > 1) ? argv[1] : "validate";
+    const char *command = (argc > 1) ? argv[1] : "detect";
 
-    if (strcmp(command, "validate") == 0) {
+    if (strcmp(command, "detect") == 0) {
         if (argc < 3) {
-            fprintf(stderr, "usage: %s validate <file>\n", argv[0]);
+            fprintf(stderr, "usage: %s detect <file>\n", argv[0]);
             return 1;
         }
 
-        int validation_status = validate(argv[2]);
+        int validation_status = detect(argv[2]);
 
         if (validation_status != 0) {
-            fprintf(stderr, "error while validating\n");
+            fprintf(stderr, "error while detecting the format\n");
             return 1;
         }
     }
     else if (strcmp(command, "list") == 0) {
-        for (size_t i = 0; i < VALIDATOR_COUNT; i++)
+        for (size_t i = 0; i < FORMAT_COUNT; i++)
         {
-            printf("%s\n", validators[i].name);
+            printf("%s\n", formats[i].name);
         }
     }
     else if (strcmp(command, "example") == 0) {
@@ -62,16 +62,16 @@ int main(int argc, char **argv)
         }
 
         int found = 0;
-        for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
-            if (strcmp(argv[2], validators[i].name) == 0) {
-                fwrite(validators[i].example, 1, validators[i].example_len, stdout);
+        for (size_t i = 0; i < FORMAT_COUNT; i++) {
+            if (strcmp(argv[2], formats[i].name) == 0) {
+                fwrite(formats[i].example, 1, formats[i].example_len, stdout);
                 found = 1;
                 break;
             }
         }
 
         if (!found) {
-            fprintf(stderr, "unknown validator: %s\n", argv[2]);
+            fprintf(stderr, "unknown format: %s\n", argv[2]);
             return 1;
         }
     }
@@ -82,12 +82,12 @@ int main(int argc, char **argv)
         }
 
         int found = 0;
-        for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
-            if (strcmp(argv[2], validators[i].name) == 0) {
-                if (validators[i].data_type == VALIDATOR_TEXT) {
+        for (size_t i = 0; i < FORMAT_COUNT; i++) {
+            if (strcmp(argv[2], formats[i].name) == 0) {
+                if (formats[i].data_type == FORMAT_TEXT) {
                     printf("TEXT\n");
                 }
-                else if (validators[i].data_type == VALIDATOR_BINARY) {
+                else if (formats[i].data_type == FORMAT_BINARY) {
                     printf("BINARY\n");
                 }
                 found = 1;
@@ -96,7 +96,7 @@ int main(int argc, char **argv)
         }
 
         if (!found) {
-            fprintf(stderr, "unknown validator: %s\n", argv[2]);
+            fprintf(stderr, "unknown format: %s\n", argv[2]);
             return 1;
         }
     }

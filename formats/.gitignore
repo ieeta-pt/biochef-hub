@@ -1,0 +1,6 @@
+src/formats_examples_generated.h
+src/formats_generated.h
+
+bioformats
+*.js
+*.wasm

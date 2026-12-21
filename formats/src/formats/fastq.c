@@ -12,7 +12,7 @@ int _is_valid_fastq_quality_char(char c)
     return (c >= 0x21 && c <= 0x7e);
 }
 
-int validate_fastq(FILE *file, size_t size)
+int detect_fastq(FILE *file, size_t size)
 {
     if (!file || size == 0) return 0;
 
@@ -38,7 +38,7 @@ int validate_fastq(FILE *file, size_t size)
     index = 0;
     while (index < size)
     {
-        // Validate header
+        // validate header
         if (fgetc(file) != '@') return 0;
         index++;
         
@@ -90,7 +90,7 @@ int validate_fastq(FILE *file, size_t size)
             if (!_is_valid_fastq_quality_char(c)) return 0;
             quality_length++;
         }
-        // Quality length must match sequence length
+        // quality length must match sequence length
         if (quality_length == 0 || quality_length != sequence_length)
             return 0;
     }

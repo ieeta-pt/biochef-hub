@@ -7,7 +7,7 @@ int _is_valid_fasta_sequence_char(char c)
            c == '*' || c == '.' || c == '-';
 }
 
-int validate_fasta(FILE *file, size_t size)
+int detect_fasta(FILE *file, size_t size)
 {
     if (!file || size == 0) return 0;
 
