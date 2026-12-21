@@ -64,7 +64,7 @@ int main(int argc, char **argv)
         int found = 0;
         for (size_t i = 0; i < VALIDATOR_COUNT; i++) {
             if (strcmp(argv[2], validators[i].name) == 0) {
-                fwrite(validators[i].examples[0].data, 1, validators[i].examples[0].size, stdout);
+                fwrite(validators[i].example, 1, validators[i].example_len, stdout);
                 found = 1;
                 break;
             }

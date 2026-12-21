@@ -14,7 +14,7 @@ cat > "$OUTPUT" << 'EOF'
 
 EOF
 
-# Generate includes
+# generate includes
 while IFS=';' read -r name _ || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
     echo "#include \"validators/$name.h\"" >> "$OUTPUT"
@@ -22,77 +22,41 @@ done < "$LIST"
 
 echo "" >> "$OUTPUT"
 
-# Embed examples
+# embed examples
 cat > "$EXAMPLES_OUTPUT" << 'EOF'
 #ifndef VALIDATORS_EXAMPLES_GENERATED_H
 #define VALIDATORS_EXAMPLES_GENERATED_H
 
 EOF
 
-while IFS=';' read -r name _ _ || [[ -n "$name" ]]; do
+while IFS=';' read -r name _ _ example || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
-
-    for example in "$EXAMPLES_DIR/$name"/*; do
-        [[ -f "$example" ]] || continue
-
-        filename=$(basename "$example")
-        filename="${filename%.*}"
-
-        xxd -i -n "${name}_example_${filename}" "$example" >> "$EXAMPLES_OUTPUT"
-        echo "" >> "$EXAMPLES_OUTPUT"
-    done
+    xxd -i -n "${name}_example" "$EXAMPLES_DIR/${name}/$example" >> "$EXAMPLES_OUTPUT"
+    echo "" >> "$EXAMPLES_OUTPUT"
 done < "$LIST"
 
 echo "#endif" >> "$EXAMPLES_OUTPUT"
 
-# Struct definitions
+# struct definitions
 cat >> "$OUTPUT" << 'EOF'
 enum ValidatorType {
     VALIDATOR_TEXT,
     VALIDATOR_BINARY
 };
 
-struct ValidatorExample {
-    const char *name;
-    const unsigned char *data;
-    size_t size;
-};
-
 struct Validator {
     const char *name;
     int (*validate)(FILE*, size_t);
     enum ValidatorType data_type;
-    const struct ValidatorExample *examples;
-    size_t example_count;
+    const unsigned char *example;
+    size_t example_len;
 };
 
-EOF
-
-# Generate example lists
-while IFS=';' read -r name _ _ || [[ -n "$name" ]]; do
-    [[ -z "$name" || "$name" == \#* ]] && continue
-
-    echo "static const struct ValidatorExample ${name}_examples[] = {" >> "$OUTPUT"
-
-    for example in "$EXAMPLES_DIR/$name"/*; do
-        [[ -f "$example" ]] || continue
-
-        filename=$(basename "$example")
-        filename="${filename%.*}"
-
-        echo "    {\"$filename\", ${name}_example_${filename}, sizeof(${name}_example_${filename})}," >> "$OUTPUT"
-    done
-
-    echo "};" >> "$OUTPUT"
-    echo "" >> "$OUTPUT"
-done < "$LIST"
-
-# Generate validator entries
-cat >> "$OUTPUT" << 'EOF'
 static struct Validator validators[] = {
 EOF
 
-while IFS=';' read -r name display_name type || [[ -n "$name" ]]; do
+# generate validator entries
+while IFS=';' read -r name display_name type example || [[ -n "$name" ]]; do
     [[ -z "$name" || "$name" == \#* ]] && continue
 
     case "$type" in
@@ -104,7 +68,7 @@ while IFS=';' read -r name display_name type || [[ -n "$name" ]]; do
             ;;
     esac
 
-    echo "    {\"$display_name\", validate_$name, $ctype, ${name}_examples, sizeof(${name}_examples) / sizeof(${name}_examples[0])}," >> "$OUTPUT"
+    echo "    {\"$display_name\", validate_$name, $ctype, ${name}_example, sizeof(${name}_example)}," >> "$OUTPUT"
 done < "$LIST"
 
 cat >> "$OUTPUT" << 'EOF'
