@@ -297,6 +297,17 @@ class MirrorTest(unittest.TestCase):
             self.copy(self.source.address, self.target.address, "other.jwk")
         self.assertEqual(self.target.writes, [])
 
+    def test_after_a_key_change_only_an_empty_registry_takes_the_catalog(self):
+        self.copy(self.source.address, self.target.address)
+        before, source, empty = self.target.tags[INDEX, "latest"], self.registry(), self.registry()
+        self.key, self.jwk = self.new_key("new.jwk")
+        self.publish(source, sequence=3)
+        with self.assertRaisesRegex(MirrorError, "signature verification failed"):
+            self.copy(source.address, self.target.address, "new.jwk")
+        self.assertEqual(self.target.tags[INDEX, "latest"], before)
+        self.copy(source.address, empty.address, "new.jwk")
+        self.assertEqual(empty.tags, source.tags)
+
     def test_a_tool_whose_bytes_changed_is_refused(self):
         tool = PREFIX + "a.two"
         self.source.blobs[tool, sha256(b"a.two binary")] = b"something else"

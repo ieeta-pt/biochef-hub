@@ -206,6 +206,14 @@ python hub.py mirror --from tools.tar --to http://silo-registry:5000 --catalog-p
 - Give the copy a certificate that its readers trust. Agents can read a registry over plain HTTP, but Cosign finds no signatures there except on `localhost`.
 - Both registries are used without credentials, and what `~/.netrc` has for them is not sent. The proxy settings (`HTTPS_PROXY`, `NO_PROXY`) and the CA file in `REQUESTS_CA_BUNDLE` are followed.
 
+**When the catalog key changes.** This is for a new signing key, not for a new catalog. `mirror` never writes over a catalog signed with another key, so the registry is emptied and loaded again:
+
+1. Give the agent the new key, in `BIOCHEF_CATALOG_PUBLIC_JWK` or with a version that has it built in, and restart it.
+2. Empty the registry, for example by starting it on a new volume.
+3. Load a new tar, or copy again, with the new key in `--catalog-public-jwk`.
+
+From step 1 to the end of step 3 the agent finds no catalog it accepts, so it refuses every tool. The new catalog's `sequence` has to go on from the old one's: an agent refuses one lower than it has accepted before, whatever key signed it.
+
 `infra/docker/dockerfile/hub.Dockerfile` builds an image with `hub.py` for the commands that only talk to registries, such as this one.
 
 ### Execution benchmarks
