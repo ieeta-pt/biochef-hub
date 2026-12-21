@@ -1,0 +1,63 @@
+tool: seqtk.seq
+runs: 5
+warmup: 2
+
+substrates:
+  - native
+  - browser_firefox
+  - browser_chrome
+
+scenarios:
+  - name: 1MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0001MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 1MB-capture
+    stdout_mode: capture
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0001MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 10MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0010MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 10MB-capture
+    stdout_mode: capture
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0010MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 100MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0100MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 100MB-capture
+    stdout_mode: capture
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_0100MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 1000MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_1000MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 2000MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_2000MB.fasta
+    command: "seq -r {files[0]}"
+
+  - name: 3000MB-file
+    stdout_mode: file
+    files:
+      - benchmarks/examples/files/fasta/homo_sapiens_3000MB.fasta
+    command: "seq -r {files[0]}"

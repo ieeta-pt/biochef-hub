@@ -3,3 +3,8 @@ Copyright 2026 IEETA
 
 Code written before the move to the Apache License 2.0 was released under the
 MIT License (Copyright (c) 2025 IEETA). Its notice is kept in LICENSE-MIT.
+
+hub/benchmarks/aioli/aioli.mjs is a modified build of Aioli
+(https://github.com/biowasm/aioli), Copyright (c) 2018 Robert Aboukhalil,
+released under the MIT License. Its notice is kept in
+hub/benchmarks/aioli/LICENSE.
