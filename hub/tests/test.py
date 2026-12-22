@@ -1,4 +1,3 @@
-import difflib
 import os
 import subprocess
 import json
@@ -11,6 +10,7 @@ import string
 
 from utils.data_types import detect_data_type, detect_binary_type, bgzf_inflate, BINARY_VALIDATORS
 from utils.type_definitions import get_example_inputs, is_binary_type
+from tests.runtime_compare import Difference, compare
 
 def test_tools(registry_dir, seed=None, empty_ok=True):
     registry_path = Path(registry_dir)
@@ -63,13 +63,18 @@ def test_tools(registry_dir, seed=None, empty_ok=True):
             # Each runtime gets its own directory, and a failed run must not
             # prevent the other runtime or subsequent tools from being tested.
             results = {}
+            run_dirs = {}
             failed_runtimes = []
             for runtime in runtimes:
                 try:
-                    ok, tool_outputs = test_tool_outputs(
+                    ok, tool_outputs, run_dir = test_tool_outputs(
                         version_dir, tool_bundle, runtime,
                         example_param_values, empty_ok=empty_ok)
-                    results[runtime] = tool_outputs
+                    # None means the build could not be run here at all, so it
+                    # has no outputs to compare.
+                    if tool_outputs is not None:
+                        results[runtime] = tool_outputs
+                        run_dirs[runtime] = run_dir
                 except Exception as err:
                     print(f"[Error] Testing {tool_bundle.get('name')} ({runtime}) raised {type(err).__name__}: {err}")
                     ok = False
@@ -86,25 +91,20 @@ def test_tools(registry_dir, seed=None, empty_ok=True):
                         for runtime in failed_runtimes
                     )
 
-            for key in results.get("wasm", {}):
-                if "native" not in results or key not in results["native"]:
-                    continue
-
-                native = results["native"][key]
-                wasm = results["wasm"][key]
-
-                if native != wasm:
-                    mismatched.append(f"{tool_bundle['name']}")
-                    diff = difflib.unified_diff(
-                        native.splitlines(keepends=True),
-                        wasm.splitlines(keepends=True),
-                        fromfile="NATIVE",
-                        tofile="WASM",
-                        lineterm="\n"
-                    )
-
+            # Only when both builds ran. An output that one of them wrote and
+            # the other did not then counts as a difference too, unless a build
+            # failed, since that failure already explains the missing output.
+            if "native" in results and "wasm" in results:
+                for key, diff, only_in in compare(
+                        tool_bundle.get("id"),
+                        results["native"], results["wasm"],
+                        native_dir=run_dirs.get("native"), wasm_dir=run_dirs.get("wasm"),
+                        one_sided=not failed_runtimes):
                     report = report_dir / f"{tool_dir.name}_{key}.diff"
-                    report.write_text("".join(diff))
+                    report.write_text(diff)
+                    mismatched.append(Difference(
+                        operation=tool_bundle.get("id") or tool_bundle["name"], output=key,
+                        diff_path=str(report), diff=diff, only_in=only_in))
 
     return failed, mismatched
 
@@ -112,6 +112,27 @@ def test_tools(registry_dir, seed=None, empty_ok=True):
 example_inputs = get_example_inputs()
 
 WASM_HARNESS = Path(__file__).resolve().parent / "run_wasm.js"
+
+class _NotRun(tuple):
+    pass
+
+
+# What run_wasm_tool returns for a build that cannot run here at all. It is
+# tested as an empty output, as before, but has nothing to compare.
+NOT_RUN = _NotRun(("", ""))
+
+# Optional parameters the test gives a value to, so that a tool that would
+# otherwise seed itself from the clock writes the same thing in both builds.
+SEED_PARAMETERS = ("seed", "random_seed")
+
+
+def is_seed_parameter(parameter):
+    return (
+        not parameter.get("required")
+        and parameter.get("name") in SEED_PARAMETERS
+        and parameter.get("type") == "integer"
+        and parameter.get("default") is None
+    )
 
 
 def safe(text):
@@ -184,7 +205,7 @@ def run_wasm_tool(bin_name, wasm_path, argv, tool_input, input_files, tmp_path):
             # failed -- reporting it as a failure would turn every recipe built
             # this way red for a reason unrelated to the recipe.
             print("[SKIP] Built without node support, so it cannot be run here")
-            return "", ""
+            return NOT_RUN
 
         print("[Error] The wasm module failed to load")
         print(safe(run.get("stderr"))[:600])
@@ -239,7 +260,7 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime, example_param_values, empt
 
             # Parameters
             for parameter in tool_bundle.get("parameters", []):
-                if not parameter.get("required"):
+                if not parameter.get("required") and not is_seed_parameter(parameter):
                     continue
 
                 # A flag ending in "=" (-chrom=) takes its value in the same
@@ -331,10 +352,12 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime, example_param_values, empt
 
             # Run tool
             print(f"Testing tool {tool_bundle['name']} ({runtime}) with command {cmd}")
+            ran = True
             if runtime == "wasm":
                 run = run_wasm_tool(bin_name, wasm_path, cmd, tool_input, input_files, tmp_path)
                 if run is None:
                     return False
+                ran = run is not NOT_RUN
                 stdout, stderr = run
             else:
                 try:
@@ -439,7 +462,7 @@ def test_tool_outputs(tool_dir, tool_bundle, runtime, example_param_values, empt
                     print(f"  Expected : {output_def['types']}")
                     all_ok = False
 
-            return (all_ok, tool_outputs)
+            return (all_ok, tool_outputs if ran else None, tmpdir)
 
     finally:
         os.chdir(base_dir)
