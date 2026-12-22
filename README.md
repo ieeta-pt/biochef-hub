@@ -135,6 +135,22 @@ python hub.py publish \
     --package-prefix <package-prefix>
 ```
 
+A published version is never replaced. Before the first push, `publish` looks up the version tag of every bundle, and if any of them is already in the registry it publishes none of them and lists them all. A changed build gets a new version: raise the `-bc.N` suffix of the recipe version. The check is on the tag, not on the digest, because rebuilding an unchanged recipe also gives a new digest. Only a 404 counts as a missing tag. Any other answer from the registry, or none, fails the publication.
+
+`--skip-published` leaves out the bundles whose version is already published and publishes the rest, which is what a run over all recipes needs. It fails if nothing is left to publish.
+
+A publication that stops half way leaves the tags it pushed in place, so publishing the same versions again is refused. Raise the `-bc.N` suffix of those recipes and publish again.
+
+A loopback registry (`localhost` or `127.0.0.1`) is for development, and there a version can be published again.
+
+`check-unpublished` runs the same lookup for recipe files, without credentials and before anything is built. The recipe validation workflow runs it on the recipes a pull request changes:
+
+```bash
+python hub.py check-unpublished path/to/biochef.yaml
+```
+
+It reads `registry.biochef.app` with the `biochef-plugins-` prefix unless `--registry` and `--package-prefix` say otherwise.
+
 ### Signing and verification
 
 Verify published artifact signatures and attestations:
@@ -167,6 +183,8 @@ python hub.py publish-catalog \
 ```
 
 Additional options allow configuring the catalog version, publication channel, sequence number, and signing key.
+
+The catalog refuses to give a version it already lists a different digest. The same version with the same digest is kept.
 
 ### Registry monitoring
 
