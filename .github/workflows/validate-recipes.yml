@@ -10,6 +10,15 @@ on:
         required: false
         type: string
         default: master
+      registry_url:
+        description: "Registry the recipe versions must not be published in yet, read without credentials."
+        required: false
+        type: string
+        default: registry.biochef.app
+      package_prefix:
+        required: false
+        type: string
+        default: biochef-plugins-
 
 jobs:
   build:
@@ -44,6 +53,23 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r ./.hub/hub/requirements.txt
+
+      - name: Refuse recipe versions that are already published
+        env:
+          RECIPE_PATHS: ${{ inputs.recipes }}
+          REGISTRY_URL: ${{ inputs.registry_url }}
+          PACKAGE_PREFIX: ${{ inputs.package_prefix }}
+        run: |
+          read -r -a recipe_paths <<< "$RECIPE_PATHS"
+          if [ "${#recipe_paths[@]}" -eq 0 ]; then
+            echo "No recipe paths were provided"
+            exit 1
+          fi
+          python ./.hub/hub/hub.py validate "${recipe_paths[@]}"
+          python ./.hub/hub/hub.py check-unpublished \
+            --registry "$REGISTRY_URL" \
+            --package-prefix "$PACKAGE_PREFIX" \
+            "${recipe_paths[@]}"
 
       - name: Install pinned Emscripten
         run: |

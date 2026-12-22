@@ -152,6 +152,11 @@ def generate_sign_and_publish_catalog(
         "packages": dict(existing_catalog["packages"]) if existing_catalog else {},
     }
 
+    _refuse_replaced_versions(
+        existing_catalog["packages"] if existing_catalog else {},
+        publish_results["artifacts"],
+    )
+
     report_by_artifact = _verification_report_by_artifact(verification_report)
     slsa_by_subject = _slsa_report_by_subject(slsa_verification_report)
     for artifact in publish_results["artifacts"]:
@@ -209,6 +214,28 @@ def generate_sign_and_publish_catalog(
         digest_reference=publish_result["digest_reference"],
         latest_digest_reference=publish_result["latest_digest_reference"],
     )
+
+
+def _refuse_replaced_versions(previous_packages: dict[str, Any], artifacts: list[dict[str, Any]]) -> None:
+    """A version already in the catalog keeps its digest. Same version and same digest is fine."""
+    replaced = []
+    for artifact in artifacts:
+        previous = previous_packages.get(artifact["package"])
+        if (
+            previous
+            and previous.get("version") == artifact["version"]
+            and previous.get("manifest_digest") != artifact["version_digest"]
+        ):
+            replaced.append(
+                f"{artifact['package']}:{artifact['version']} "
+                f"({previous.get('manifest_digest')} -> {artifact['version_digest']})"
+            )
+    if replaced:
+        listed = "\n".join(f"  - {item}" for item in replaced)
+        raise CatalogError(
+            f"Refusing to give {len(replaced)} catalogued version(s) a different digest:\n{listed}\n"
+            "Raise the -bc.N suffix of the recipe version to publish a changed build."
+        )
 
 
 def _catalog_entry(

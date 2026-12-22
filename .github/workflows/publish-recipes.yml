@@ -28,6 +28,11 @@ on:
         required: false
         type: boolean
         default: false
+      skip_published:
+        description: "Leave out recipe versions that are already in the registry and publish the rest, instead of failing. For a run over all recipes."
+        required: false
+        type: boolean
+        default: false
       biowasm_builder_image:
         required: false
         type: string
@@ -199,10 +204,16 @@ jobs:
           ORAS_AUTH_BACKEND: ${{ inputs.oras_auth }}
           REGISTRY_URL: ${{ inputs.registry_url }}
           PACKAGE_PREFIX: ${{ inputs.package_prefix }}
+          SKIP_PUBLISHED: ${{ inputs.skip_published }}
         run: |
+          skip=()
+          if [ "$SKIP_PUBLISHED" = "true" ]; then
+            skip=(--skip-published)
+          fi
           python ./.hub/hub/hub.py publish \
             --registry "$REGISTRY_URL" \
-            --package-prefix "$PACKAGE_PREFIX"
+            --package-prefix "$PACKAGE_PREFIX" \
+            "${skip[@]}"
 
       - name: Install Cosign
         uses: sigstore/cosign-installer@v4.1.2

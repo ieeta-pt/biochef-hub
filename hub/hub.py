@@ -115,10 +115,36 @@ def publish_cmd(args):
     from publish.publish import publish_plugins
 
     registry_url = args.registry
-    results = publish_plugins(registry_url, args.registry_dir, package_prefix=args.package_prefix)
+    results = publish_plugins(
+        registry_url,
+        args.registry_dir,
+        package_prefix=args.package_prefix,
+        skip_published=args.skip_published,
+    )
     print(f"Published {len(results['artifacts'])} bundle(s)")
     for artifact in results["artifacts"]:
         print(f"  - {artifact['digest_reference']}")
+
+def check_unpublished_cmd(args):
+    import yaml
+    from builders.builder import bundle_identities
+    from publish.publish import get_oras_client, published_versions, version_reference
+
+    identities = []
+    for path in args.paths:
+        with open(path) as f:
+            recipe = yaml.safe_load(f)
+        identities.extend(bundle_identities(recipe))
+
+    client = get_oras_client(args.registry, login=False)
+    published = published_versions(client, args.registry, identities, package_prefix=args.package_prefix)
+    if published:
+        print(f"{len(published)} version(s) are already published:")
+        for plugin_id, plugin_version in published:
+            print(f"  - {version_reference(args.registry, plugin_id, plugin_version, args.package_prefix)}")
+        print("A published version is never replaced. Raise the -bc.N suffix of the recipe version.")
+        sys.exit(1)
+    print(f"None of the {len(identities)} version(s) is published yet")
 
 def verify_attestations_cmd(args):
     from signing.verify import verify_published_artifacts, write_verification_report
@@ -294,7 +320,14 @@ def main():
     publish_parser.add_argument('--registry', required=True, help="URL of the registry to publish to")
     publish_parser.add_argument("--registry-dir", default=REGISTRY_DIR, help="Registry bundle directory to publish")
     publish_parser.add_argument("--package-prefix", default="biochef-plugins-", help="OCI package name prefix. Use a test-only prefix for sandbox registries.")
+    publish_parser.add_argument("--skip-published", action="store_true", help="Leave out bundles whose version is already in the registry and publish the rest, instead of failing")
     publish_parser.set_defaults(func=publish_cmd)
+
+    check_unpublished_parser = subparsers.add_parser("check-unpublished", help="Fail if a version these recipes build is already in the registry")
+    check_unpublished_parser.add_argument("paths", nargs="+", help="Recipe files to check")
+    check_unpublished_parser.add_argument("--registry", default="registry.biochef.app", help="Registry to read, without credentials")
+    check_unpublished_parser.add_argument("--package-prefix", default="biochef-plugins-", help="OCI package name prefix")
+    check_unpublished_parser.set_defaults(func=check_unpublished_cmd)
 
     verify_parser = subparsers.add_parser("verify-attestations")
     verify_parser.add_argument("--registry-dir", default=REGISTRY_DIR, help="Registry bundle directory to scan")

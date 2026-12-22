@@ -17,6 +17,19 @@ def reset_dir(dir_to_reset):
         shutil.rmtree(dir_to_reset)
     os.makedirs(dir_to_reset, exist_ok=True)
 
+def bundle_identity(recipe, operation):
+    """The (operation id, version) a recipe operation is built and published under."""
+    return (
+        safe_segment(operation["id"], "operation id"),
+        safe_segment(recipe["version"], "recipe version"),
+    )
+
+
+def bundle_identities(recipe):
+    """Every (operation id, version) a recipe builds, one per operation."""
+    return [bundle_identity(recipe, operation) for operation in recipe["operations"]]
+
+
 def build_wasm(recipe, recipe_dir, build_dir):
     tool_name = recipe["name"]
     wasm_settings = recipe['build']['wasm']
@@ -114,9 +127,8 @@ def build_plugins(file_paths, build_dir, registry_dir):
                 detail = f": {error}" if error else ""
                 raise RuntimeError(f"Failed to build declared {runtime} runtime for {recipe['name']}{detail}")
 
-        recipe_version = safe_segment(recipe["version"], "recipe version")
         for operation in recipe["operations"]:
-            operation_id = safe_segment(operation["id"], "operation id")
+            operation_id, recipe_version = bundle_identity(recipe, operation)
             plugin_dir = Path(registry_dir) / operation_id / recipe_version
             os.makedirs(plugin_dir, exist_ok=True)
 
