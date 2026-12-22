@@ -65,6 +65,7 @@ jobs:
             echo "No recipe paths were provided"
             exit 1
           fi
+          python ./.hub/hub/hub.py validate "${recipe_paths[@]}"
           python ./.hub/hub/hub.py check-unpublished \
             --registry "$REGISTRY_URL" \
             --package-prefix "$PACKAGE_PREFIX" \
