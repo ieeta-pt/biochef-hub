@@ -203,6 +203,15 @@ class ToolRulesTest(unittest.TestCase):
         self.assertEqual(differs("muscle.disperse", native.format(0), wasm.format(0)), [])
         self.assertEqual(len(differs("muscle.disperse", native.format(0), wasm.format(1))), 1)
 
+    def test_muscle_disperse_elapsed_time(self):
+        template = (
+            "@disperse file=input_in.txt D_LP={} D_Cols=0\n"
+            "Finished Tue Dec 22 11:04:32 2026\n"
+            "Elapsed time {}\n"
+        )
+        self.assertEqual(differs("muscle.disperse", template.format(0, "00:00"), template.format(0, "01:07")), [])
+        self.assertEqual(len(differs("muscle.disperse", template.format(0, "00:00"), template.format(1, "01:07"))), 1)
+
     def test_muscle_rules_do_not_reach_muscle_align(self):
         self.assertEqual(len(differs("muscle.align", "Max memory 298Mb\n", "Max memory 0.0b\n")), 1)
 

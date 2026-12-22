@@ -72,6 +72,11 @@ RULES = {
             r"\1",
             "muscle logs the most memory it used",
         ),
+        _rule(
+            r"^(Elapsed time) \d+(?::\d\d)+$",
+            r"\1",
+            "muscle logs how long the run took",
+        ),
     ],
 }
 
