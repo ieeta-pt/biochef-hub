@@ -11,6 +11,28 @@ from builders.container import is_sha256_digest
 
 PUBLISH_RESULTS_SCHEMA = "biochef.publish-results.v1"
 
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1"}
+
+MANIFEST_ACCEPT = ", ".join((
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+))
+
+
+class AlreadyPublishedError(RuntimeError):
+    """A version that is already in the registry was about to be published again."""
+
+    def __init__(self, references):
+        self.references = list(references)
+        listed = "\n".join(f"  - {reference}" for reference in self.references)
+        super().__init__(
+            f"{len(self.references)} version(s) are already published:\n{listed}\n"
+            "A published version is never replaced. Raise the -bc.N suffix of the "
+            "recipe version to publish a changed build."
+        )
+
 
 class RegistryFile:
     def __init__(self, path: str | Path, media_type: str):
@@ -28,10 +50,7 @@ def get_oras_client(registry_url, login=True):
     them to publish; pass login=False to pull from a public registry without
     logging in.
     """
-    parsed_registry = urlparse(
-        registry_url if "://" in registry_url else f"//{registry_url}"
-    )
-    if parsed_registry.hostname in {"localhost", "127.0.0.1"}:
+    if is_loopback_registry(registry_url):
         client = oras.client.OrasClient(hostname=registry_url, insecure=True)
     elif not login:
         client = oras.client.OrasClient(hostname=registry_url)
@@ -53,9 +72,53 @@ def get_oras_client(registry_url, login=True):
     return client
 
 
-def publish_plugin(registry_url, plugin_id, plugin_version, files: List[RegistryFile], package_prefix="biochef-plugins-"):
+def is_loopback_registry(registry_url) -> bool:
+    """A registry on this machine, where development builds are published again freely."""
+    parsed_registry = urlparse(
+        registry_url if "://" in registry_url else f"//{registry_url}"
+    )
+    return parsed_registry.hostname in LOOPBACK_HOSTS
 
-    client = get_oras_client(registry_url)
+
+def tag_exists(client, registry_url, package, tag) -> bool:
+    """Whether <package>:<tag> is in the registry.
+
+    Only a 404 means the tag is missing. Any other answer, or no answer, raises,
+    so a registry that cannot be read is never taken for one without the tag.
+    """
+    host = registry_url.split("://", 1)[-1].rstrip("/")
+    url = f"{client.prefix}://{host}/v2/{package}/manifests/{tag}"
+    try:
+        response = client.do_request(url, "GET", headers={"Accept": MANIFEST_ACCEPT})
+    except Exception as exc:
+        raise RuntimeError(f"Could not look up {host}/{package}:{tag}: {exc}") from exc
+    if response.status_code == 200:
+        return True
+    if response.status_code == 404:
+        return False
+    raise RuntimeError(
+        f"Could not look up {host}/{package}:{tag}: the registry answered {response.status_code}"
+    )
+
+
+def published_versions(client, registry_url, identities, package_prefix="biochef-plugins-"):
+    """The (operation id, version) pairs whose version tag already exists."""
+    return [
+        (plugin_id, plugin_version)
+        for plugin_id, plugin_version in identities
+        if tag_exists(client, registry_url, _package_name(package_prefix, plugin_id), plugin_version)
+    ]
+
+
+def version_reference(registry_url, plugin_id, plugin_version, package_prefix="biochef-plugins-"):
+    host = registry_url.split("://", 1)[-1].rstrip("/")
+    return f"{host}/{_package_name(package_prefix, plugin_id)}:{plugin_version}"
+
+
+def publish_plugin(registry_url, plugin_id, plugin_version, files: List[RegistryFile], package_prefix="biochef-plugins-", client=None):
+
+    if client is None:
+        client = get_oras_client(registry_url)
 
     annotations = {
         "org.opencontainers.image.title": f"BioChef Plugin {plugin_id}",
@@ -122,7 +185,14 @@ def get_media_type(file: Path) -> str:
     return media_types.get(file.suffix, "application/octet-stream")
 
 
-def publish_plugins(registry_url, registry_dir, package_prefix="biochef-plugins-"):
+def publish_plugins(registry_url, registry_dir, package_prefix="biochef-plugins-", skip_published=False):
+    """Publishes every bundle under registry_dir, or none of them.
+
+    A version tag that already exists is never pushed again. Without
+    skip_published, any such version fails the whole publication before the
+    first push. With it, those bundles are left out and the rest are published.
+    A loopback registry is for development, and there a version is pushed again.
+    """
     registry_path = Path(registry_dir).resolve()
     if not registry_path.is_dir():
         raise RuntimeError(f"Registry directory does not exist: {registry_path}")
@@ -183,9 +253,41 @@ def publish_plugins(registry_url, registry_dir, package_prefix="biochef-plugins-
         "artifacts": [],
     }
 
+    client = get_oras_client(registry_url)
+    if skip_published or not is_loopback_registry(registry_url):
+        published = set(published_versions(
+            client,
+            registry_url,
+            [(plugin_id, plugin_version) for plugin_id, plugin_version, _ in prepared_artifacts],
+            package_prefix=package_prefix,
+        ))
+        if published and not skip_published:
+            raise AlreadyPublishedError(
+                version_reference(registry_url, plugin_id, plugin_version, package_prefix)
+                for plugin_id, plugin_version, _ in prepared_artifacts
+                if (plugin_id, plugin_version) in published
+            )
+        for plugin_id, plugin_version, _ in prepared_artifacts:
+            if (plugin_id, plugin_version) in published:
+                print(
+                    "Skipping, already published: "
+                    f"{version_reference(registry_url, plugin_id, plugin_version, package_prefix)}"
+                )
+        prepared_artifacts = [
+            artifact for artifact in prepared_artifacts
+            if (artifact[0], artifact[1]) not in published
+        ]
+        if not prepared_artifacts:
+            raise RuntimeError(
+                "Every bundle under the registry directory is already published, so "
+                "there is nothing to publish. Raise the -bc.N suffix of a recipe "
+                "version to publish a changed build."
+            )
+
     for plugin_id, plugin_version, files in prepared_artifacts:
         artifact = publish_plugin(
-            registry_url, plugin_id, plugin_version, files, package_prefix=package_prefix)
+            registry_url, plugin_id, plugin_version, files,
+            package_prefix=package_prefix, client=client)
         publish_results["artifacts"].append(artifact)
 
     validate_publish_results(publish_results)
