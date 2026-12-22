@@ -253,6 +253,31 @@ class SeedTest(InTempDir):
         self.assertEqual(argv, [])
 
 
+class WasmThatCannotRunTest(InTempDir):
+    def run_wasm(self, returned):
+        version_dir, bundle = make_bundle(self.registry, "x.op")
+        wasm = version_dir / "runtime" / "wasm"
+        wasm.mkdir(parents=True)
+        (wasm / "tool.js").write_text("")
+        with mock.patch.object(hub_test, "run_wasm_tool", return_value=returned):
+            return hub_test.test_tool_outputs(
+                version_dir, bundle, "wasm", {"string": "abc", "integer": 4, "float": 1.5})
+
+    def test_a_build_without_node_support_has_nothing_to_compare(self):
+        ok, outputs, _ = self.run_wasm(hub_test.NOT_RUN)
+        self.assertTrue(ok)
+        self.assertIsNone(outputs)
+
+    def test_a_build_that_ran_has_its_outputs(self):
+        ok, outputs, _ = self.run_wasm(("result\n", ""))
+        self.assertTrue(ok)
+        self.assertEqual(outputs, {"out": "result\n"})
+
+    def test_an_empty_output_that_ran_is_still_compared(self):
+        ok, outputs, _ = self.run_wasm(("", ""))
+        self.assertEqual(outputs, {})
+
+
 class ReportTest(unittest.TestCase):
     def difference(self, operation="x.op", output="out", diff="-a\n+b\n", only_in=None):
         return rc.Difference(operation=operation, output=output,
@@ -279,6 +304,8 @@ class ReportTest(unittest.TestCase):
         diff = "".join(f"+{'x' * 500}\n" if i == 0 else f"+{i}\n" for i in range(30))
         lines = self.lines([self.difference(diff=diff)], False)
         self.assertIn("      ... (10 more lines)", lines)
+        self.assertIn("      +19", lines)
+        self.assertNotIn("      +20", lines)
         self.assertTrue(any("(301 more characters)" in line for line in lines))
         self.assertFalse(any(len(line) > 300 for line in lines))
 
