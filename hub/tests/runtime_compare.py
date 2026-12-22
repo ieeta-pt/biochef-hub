@@ -32,9 +32,9 @@ def _rule(pattern, replacement, reason):
 RULES = {
     "bcftools": [
         _rule(
-            r"^(##bcftools_\w+Command=.*); Date=[^\n]*$",
+            r"^(##bcftools[_/]\w+Command=.*); Date=[^\n]*$",
             r"\1",
-            "bcftools records the time it ran after the command line in the VCF header",
+            "bcftools records the time it ran after the command line in the VCF header (csq names it bcftools/csq)",
         ),
     ],
     "bcftools.gtcheck": [

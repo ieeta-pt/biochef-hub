@@ -159,6 +159,12 @@ class ToolRulesTest(unittest.TestCase):
         changed = header.replace("-o out.txt", "-x INFO -o out.txt")
         self.assertEqual(len(differs("bcftools.annotate", header.format("19") + body, changed.format("20") + body)), 1)
 
+    def test_bcftools_csq_date(self):
+        header = "##bcftools/csqCommand=csq -p a -o out.txt input_in.txt; Date=Tue Dec 22 11:09:{} 2026\n"
+        self.assertEqual(differs("bcftools.csq", header.format("07"), header.format("08")), [])
+        changed = header.replace("-p a", "-p m")
+        self.assertEqual(len(differs("bcftools.csq", header.format("07"), changed.format("08"))), 1)
+
     def test_bcftools_date_only_at_the_end_of_a_command_line(self):
         line = "##source=tool; Date=Tue Dec 22 11:06:{} 2026\n"
         self.assertEqual(len(differs("bcftools.view", line.format("19"), line.format("20"))), 1)
