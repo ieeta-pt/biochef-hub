@@ -59,6 +59,11 @@ def build_cmd(args):
     if not recipes: return
     build_plugins(recipes, BUILD_DIR, REGISTRY_DIR)
 
+def report_differences(mismatched):
+    from tests.runtime_compare import report
+
+    report(mismatched)
+
 def test_cmd(args):
     from tests.test import test_tools
     from utils.type_definitions import validate_type_examples
@@ -73,7 +78,11 @@ def test_cmd(args):
         print("Type definition example validation successful")
 
     failed_tests, mismatched = test_tools(REGISTRY_DIR, seed=args.seed)
-    
+
+    # A difference between the two builds is shown, and never fails the run:
+    # some tools differ because of the C library they are built against.
+    report_differences(mismatched)
+
     if len(failed_tests) > 0:
         # Exits non-zero so the failure reaches CI. Without this the result was
         # printed and the command still succeeded, so a failing tool could not
@@ -81,7 +90,11 @@ def test_cmd(args):
         print(f"The following operations failed the tests: {failed_tests}")
         raise SystemExit(1)
 
-    print("All tests passed")
+    if mismatched:
+        print(f"All tests passed, and {len(mismatched)} outputs differ between the native "
+              "and wasm builds, which does not fail the tests")
+    else:
+        print("All tests passed")
 
 def sbom_cmd(args):
     from sbom.generate import generate_sboms
@@ -261,8 +274,11 @@ def compare_outputs_cmd(args):
     if len(failed_tests) > 0:
         print(f"\nThe following {len(failed_tests)} operations failed the tests: {failed_tests}")
 
+    report_differences(mismatched)
     if len(mismatched) > 0:
-        print(f"\nThe following {len(mismatched)} operations had mismatched outputs: {mismatched}")
+        operations = len({difference.operation for difference in mismatched})
+        print(f"\n{len(mismatched)} outputs of {operations} operations differ between the "
+              "native and wasm builds, which does not fail this command")
     else:
         print("\nAll tools had matching outputs")
 
