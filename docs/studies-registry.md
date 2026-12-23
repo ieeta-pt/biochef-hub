@@ -25,7 +25,7 @@ Every call carries the member's ID token from the editor's login, checked as the
 
 | Route | Who |
 |---|---|
-| `GET /studies` | The studies the member proposed, joined or asked to join |
+| `GET /studies` | The studies the member proposed, joined or asked to join, each with its `name`, `starts_at` and `nodes` (from the latest version, or the draft before there is one) and `proposer_name` (the `name` in the proposer's binding token, or `null`) |
 | `POST /studies` | Anyone: stores a signed draft and answers the study ID |
 | `GET /studies/{id}/draft` | Anyone logged in while the study is open to join requests, then its members |
 | `POST /studies/{id}/joining` | The proposer: `{"open": false}` closes the study to join requests, `true` opens it |
@@ -35,21 +35,28 @@ Every call carries the member's ID token from the editor's login, checked as the
 | `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
 | `POST /studies/{id}/versions` | The proposer: a version they signed |
 | `POST /studies/{id}/versions/{v}/acceptances` | Every member, those who only receive results too: their signed acceptance, and a sealed token for each node it names, if any |
-| `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}` |
+| `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}`, and optionally `about` and `ask` (below) |
+| `POST /studies/{id}/workflows/{digest}/ask` | A member who runs jobs under the workflow's version: asks its nodes to approve a workflow that was shared without asking. Asking again does nothing. 409 once it is withdrawn or the study has ended |
 | `POST /studies/{id}/workflows/{digest}/withdraw` | Whoever added it, or the proposer |
-| `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out |
+| `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out. Each version also has `stored_at`, and each workflow `about`, `added_by` (the member name of who added it in that version, never their login, and `null` once they are no longer in the study), `added_at` and `asked_at` (`null` until its nodes are asked) |
 
 A study someone is not in answers 404, as one that doesn't exist does.
+
+### Sharing a workflow before asking its nodes
+
+`about` is how the editor shows a workflow: `{"name": "…", "canvas": {…}}`, with the name as a study's (below) and the canvas a JSON object of at most 256 KiB in its RFC 8785 form, kept without being read. It is neither signed nor part of the workflow's digest, so the editor uses the canvas only if it gives the same digest as the workflow.
+
+`ask` is `true` unless the body says otherwise, and then the workflow goes to its nodes as it always did. With `false` the workflow stays in the study for its members to see, and no node gets it until a member asks with `/ask`. The same workflow sent again to the same version answers its digest and keeps its first `about`; sent without `ask`, or with `true`, it is asked if it was not yet. `false` never takes a request back.
 
 ## The coordinator's API
 
 | Route | What |
 |---|---|
-| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll |
+| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll. A workflow only once its nodes were asked |
 | `GET /nodes/{node}/studies/{id}/versions/{v}` | A version that names the node |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The version's acceptances, each with this node's sealed token if it names one |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/joining` | The draft and the accepted join requests, for the node's own checks |
-| `GET /nodes/{node}/workflows/{digest}` | A workflow added to a version that names the node |
+| `GET /nodes/{node}/workflows/{digest}` | A workflow added to a version that names the node, once its nodes were asked |
 | `POST /decisions` | A node's decision as the node sent it: `{decision_id, decision, signature}` |
 | `GET /studies/{id}/statement` | The signed statement of the study's newest version |
 
@@ -64,12 +71,14 @@ Versions, acceptances, workflows and decisions have the shapes of `models.py` in
 **Draft** (`biochef.study-draft.v1`), signed by the proposer. The study ID is the SHA-256 of its RFC 8785 form, signature included.
 
 ```json
-{"schema": "biochef.study-draft.v1", "goal": "…",
- "nodes": [{"node": "silo-a", "datasets": ["…"]}],
+{"schema": "biochef.study-draft.v1", "name": "Allele frequency", "goal": "…",
+ "starts_at": "2027-01-04T09:00:00Z", "nodes": [{"node": "silo-a", "datasets": ["…"]}],
  "proposer": {"ls_aai_id": "…", "signing_key": {"crv": "P-256", "kty": "EC", "x": "…", "y": "…"},
               "result_key": "age1…", "binding_token": "…"},
  "created_at": "2026-12-18T10:00:00Z", "signature": {"alg": "ES256", "sig": "…"}}
 ```
+
+A draft and a version may each have a `name` and a `starts_at`, and both are signed with the rest. The study's name is the latest version's, or the draft's if the version has none, and so is its start. A name is 1 to 200 characters on one line, with no spaces around it and no control or invisible characters (Unicode categories Cc, Cf, Zl and Zp), which could change the order it reads in. `starts_at` is a date with its zone, to be read only: no node holds to it.
 
 **Join request** (`biochef.join-request.v1`), signed with the key it carries. `role` is `runs_jobs` or `receives_results`.
 
@@ -90,7 +99,7 @@ Versions, acceptances, workflows and decisions have the shapes of `models.py` in
 
 Nodes check everything again. These checks keep wrong documents out of what the editor shows.
 
-- **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling.
+- **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling. A name, if any, is one plain line.
 - **Join requests:** for this study, while it is open; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
 - **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
