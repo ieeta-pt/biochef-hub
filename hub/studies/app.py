@@ -121,8 +121,7 @@ def members_app(settings: Settings, database: db.Database | None = None) -> Fast
                  summary="The proposer invites someone by email")
     def invite(request: Request, member: CurrentMember, study_id: StudyId,
                body: Document) -> dict:
-        made, _secret = run(request, lambda s: registry.invite(s, study_id, body, member,
-                                                               editor, now()))
+        made = run(request, lambda s: registry.invite(s, study_id, body, member, editor, now()))
         # Sent once the invitation is kept, with no transaction open.
         emailed = bool(settings.smtp_host) and mail.send(settings, mail.Invitation(
             to=made["to"], study=made["study"], inviter=made["inviter"], role=made["role"],

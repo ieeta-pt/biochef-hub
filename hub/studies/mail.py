@@ -6,13 +6,15 @@ nothing they write can add a header, a recipient or lines to the email.
 
 import logging
 import smtplib
+import socket
 import ssl
 import threading
 import time
 import unicodedata
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr
 
 from studies.config import Settings
 
@@ -46,11 +48,15 @@ def one_line(text: str, limit: int = 200) -> str:
 def message(invitation: Invitation, sender: str) -> EmailMessage:
     study = one_line(invitation.study)
     inviter = one_line(invitation.inviter) if invitation.inviter else None
-    day = invitation.expires_at
-    until = f"{day.day} {MONTHS[day.month - 1]} {day.year}"
+    end = invitation.expires_at.astimezone(timezone.utc)
+    until = f"{end.day} {MONTHS[end.month - 1]} {end.year} at {end:%H:%M} UTC"
     mail = EmailMessage()
     mail["From"] = sender
     mail["To"] = invitation.to
+    # Neither smtplib nor every mail server adds these two, and an email without them is
+    # often taken for spam. The domain is the sender's, not this machine's name.
+    mail["Date"] = datetime.now(timezone.utc)
+    mail["Message-ID"] = make_msgid(domain=parseaddr(sender)[1].rpartition("@")[2])
     mail["Subject"] = (f'{inviter} invites you to the study "{study}"' if inviter
                        else f'An invitation to the study "{study}"')
     mail.set_content(
@@ -58,8 +64,8 @@ def message(invitation: Invitation, sender: str) -> EmailMessage:
         f"Study     {study}\n"
         f"Your role {ROLES[invitation.role]}\n\n"
         f"Open the invitation: {invitation.link}\n\n"
-        f"It works once, until {until}. You sign in with LS Login, read what the\n"
-        "study is for, and then accept or decline.\n\n"
+        f"It works once, until {until}. You sign in with LS Login,\n"
+        "read what the study is for, and then accept or decline.\n\n"
         + (f"If you do not know {inviter}, you can ignore this email.\n" if inviter
            else "If you did not expect it, you can ignore this email.\n"))
     return mail
@@ -76,36 +82,49 @@ def _connect(settings: Settings) -> smtplib.SMTP:
     return server
 
 
+def _cut(server: smtplib.SMTP) -> None:
+    """End the connection for the thread that waits on it. SMTP.close() would wait too."""
+    try:
+        server.sock.shutdown(socket.SHUT_RDWR)
+    except (OSError, AttributeError):
+        pass  # it had ended
+
+
 def send(settings: Settings, invitation: Invitation) -> bool:
     """Whether the mail server took the email, within DEADLINE_S in all."""
     mail = message(invitation, settings.mail_from)
     held: list[smtplib.SMTP] = []
-    sent = threading.Event()
+    taken, over, late = threading.Event(), threading.Event(), threading.Event()
 
     def work() -> None:
         try:
-            server = _connect(settings)
-            held.append(server)
-            with server:
+            with _connect(settings) as server:
+                held.append(server)
                 if settings.smtp_user:
                     password = (settings.smtp_password_file.read_text().strip()
                                 if settings.smtp_password_file else "")
                     server.login(settings.smtp_user, password)
+                if late.is_set():
+                    return  # the answer said it was not sent
                 server.send_message(mail)
-            sent.set()
+                # Taken, whatever the server says to QUIT.
+                taken.set()
+                over.set()
         except (OSError, smtplib.SMTPException, ValueError) as failure:
-            logger.warning("The mail server did not take an invitation: %s",
-                           type(failure).__name__)
+            if not taken.is_set() and not late.is_set():
+                logger.warning("The mail server did not take an invitation: %s",
+                               type(failure).__name__)
+        finally:
+            over.set()
 
     started = time.monotonic()
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
-    worker.join(DEADLINE_S)
-    if worker.is_alive():
+    threading.Thread(target=work, daemon=True).start()
+    if not over.wait(DEADLINE_S):
+        late.set()
+        for server in held:
+            _cut(server)
         logger.warning("The mail server took more than %d s; the invitation was not sent",
                        DEADLINE_S)
-        for server in held:
-            server.close()
-        return False
-    logger.info("Invitation emailed in %.1f s", time.monotonic() - started)
-    return sent.is_set()
+    if taken.is_set():
+        logger.info("Invitation emailed in %.1f s", time.monotonic() - started)
+    return taken.is_set()

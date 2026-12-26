@@ -76,9 +76,8 @@ class Invitation(Base):
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     emailed: Mapped[bool] = mapped_column(Boolean, default=False)
     used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    # The join request that used it, and whose it is.
+    # The join request of who used it: the one they sent last, if they changed keys.
     join_request: Mapped[str | None] = mapped_column(String(71), nullable=True)
-    used_by: Mapped[str | None] = mapped_column(String(600), nullable=True)
     declined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     canceled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 

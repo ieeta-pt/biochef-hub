@@ -185,7 +185,7 @@ class Person:
 class MailServer:
     """A mail server, enough of one for smtplib: it keeps every email it takes, with its
     recipients. One that hangs takes the connection and never answers; a slow one waits
-    before each answer."""
+    before each answer, or, given {command: seconds}, before the answers to those."""
 
     def __init__(self, hangs=False, slow=0):
         self.mails, self.recipients = [], []
@@ -196,8 +196,9 @@ class MailServer:
                 if hangs:
                     time.sleep(30)
                     return
+                verb = ""
                 def say(text):
-                    time.sleep(slow)
+                    time.sleep(slow.get(verb[:4], 0) if isinstance(slow, dict) else slow)
                     self.wfile.write(text.encode() + b"\r\n")
                 say("220 mail.example.org")
                 while line := self.rfile.readline():
@@ -1075,7 +1076,10 @@ class StudiesTest(unittest.TestCase):
                          'Researcher A invites you to the study "Allele frequencies in adults"')
         body = email.get_content()
         until = datetime.fromisoformat(made["expires_at"])
-        self.assertIn(f"It works once, until {until.day} {mail.MONTHS[until.month - 1]} {until.year}.", body)
+        self.assertIn(f"It works once, until {until.day} {mail.MONTHS[until.month - 1]} "
+                      f"{until.year} at {until:%H:%M} UTC.", body)
+        self.assertLess(abs(email["Date"].datetime - datetime.now(timezone.utc)), timedelta(minutes=1))
+        self.assertRegex(email["Message-ID"], r"^<[^@<>]+@example\.org>$")
         self.assertIn("Your role You can run workflows in the study's nodes", body)
         self.assertIn("If you do not know Researcher A, you can ignore this email.", body)
         link = next(line for line in body.splitlines() if line.startswith("Open the invitation: "))
@@ -1171,6 +1175,7 @@ class StudiesTest(unittest.TestCase):
         number = self.call(self.ana, "GET", f"{path}/invitations", status=200).json()[-1]["invitation_id"]
         self.call(self.bruno, "DELETE", f"{path}/invitations/{number}", status=403)
         self.call(self.ana, "DELETE", f"{path}/invitations/{number}", status=204)
+        self.call(self.ana, "DELETE", f"{path}/invitations/{number}", status=204)
         self.assertEqual(self.call(self.carla, "POST", joins, {"join_request": self.join_request(
             self.carla, study_id), "secret": canceled}, 404).json(), late)
         self.call(self.carla, "POST", f"{path}/invitations/open", {"secret": canceled}, 404)
@@ -1214,6 +1219,60 @@ class StudiesTest(unittest.TestCase):
         with self.database.session() as session:
             self.assertEqual(session.query(db.JoinRequest).count(), 1)
 
+    def test_only_the_first_of_two_things_at_once_happens_to_an_invitation(self):
+        other = TestClient(members_app(self.settings, self.database))
+        close = registry._close
+
+        def use(client, path, _number, secret, request):
+            return client.post(f"{path}/join-requests", json={"join_request": request, "secret": secret},
+                               headers=self.bruno.headers)
+
+        def decline(client, path, _number, secret, _request):
+            return client.post(f"{path}/invitations/decline", json={"secret": secret},
+                               headers=self.carla.headers)
+
+        def cancel(client, path, number, _secret, _request):
+            return client.delete(f"{path}/invitations/{number}", headers=self.ana.headers)
+
+        for number, (late, first, status, state) in enumerate((
+            (use, cancel, 404, "canceled"), (use, decline, 404, "declined"),
+            (use, use, 201, "used"), (cancel, use, 409, "used"), (decline, use, 404, "used"),
+            (cancel, decline, 204, "declined"),
+        ), 1):
+            with self.subTest(late=late.__name__, first=first.__name__):
+                study_id = self.call(self.ana, "POST", "/studies", self.draft(goal=f"Study {number}"),
+                                     201).json()["study_id"]
+                case = (f"{API}/studies/{study_id}", number, self.invite(study_id),
+                        self.join_request(self.bruno, study_id))
+                before = [lambda: first(other, *case)]
+
+                def closing(*args, **values):
+                    # The late one has found the invitation open: now the first one happens.
+                    if before:
+                        thread = threading.Thread(target=before.pop())
+                        thread.start()
+                        thread.join()
+                    return close(*args, **values)
+                with mock.patch("studies.registry._close", side_effect=closing):
+                    answer = late(self.members, *case)
+                self.assertEqual(answer.status_code, status, answer.text)
+                row = self.call(self.ana, "GET", f"/studies/{study_id}/invitations",
+                                status=200).json()[0]
+                self.assertEqual((row["state"], row["email"] is None), (state, state != "used"))
+                requests_ = self.call(self.ana, "GET", f"/studies/{study_id}/join-requests",
+                                      status=200).json()
+                self.assertEqual([r["digest"] for r in requests_],
+                                 [row["join_request"]] if state == "used" else [])
+
+    def test_an_invitation_used_already_is_not_cancelled(self):
+        study_id = self.create()
+        _, digest = self.join(self.bruno, study_id, accept=False)
+        path = f"/studies/{study_id}/invitations"
+        self.assertIn("used already", self.call(self.ana, "DELETE", f"{path}/1", status=409).text)
+        row = self.call(self.ana, "GET", path, status=200).json()[0]
+        self.assertEqual((row["state"], row["email"], row["join_request"]),
+                         ("used", "bruno@example.org", digest))
+
     def test_new_keys_need_no_new_invitation(self):
         study_id = self.create()
         joins = f"/studies/{study_id}/join-requests"
@@ -1228,6 +1287,10 @@ class StudiesTest(unittest.TestCase):
             listed = self.call(self.ana, "GET", joins, status=200).json()
             self.assertEqual([r["accepted"] for r in listed], [False])
             self.assertEqual(listed[0]["join_request"]["signing_key"], self.bruno.jwk)
+            # The invitation goes with him: until he is accepted, Ana sees his address by it.
+            row = self.call(self.ana, "GET", f"/studies/{study_id}/invitations", status=200).json()[0]
+            self.assertEqual((row["join_request"], row["email"]),
+                             (listed[0]["digest"], None if accepted else "bruno@example.org"))
         self.assertIn("another role needs an invitation", self.call(
             self.bruno, "POST", joins, {"join_request": self.join_request(
                 self.bruno, study_id, "receives_results")}, 409).text)
@@ -1264,13 +1327,47 @@ class StudiesTest(unittest.TestCase):
                                    status=200).json()[0]["state"], "not_sent")
 
     def test_a_slow_mail_server_is_given_up_on_in_all(self):
-        self.with_mail(slow=2)
+        # Each answer comes within the time of one step, and all of them do not.
+        connect = mail._connect
+        for slow, connecting in ((0.3, 0), ({"MAIL": 0.9, "RCPT": 30}, 0), (0, 1.5)):
+            with self.subTest(slow=slow, connecting=connecting):
+                server = self.with_mail(slow=slow)
+
+                def connected(settings):
+                    time.sleep(connecting)
+                    return connect(settings)
+                study_id = self.create()
+                with (mock.patch("studies.mail.DEADLINE_S", 1),
+                      mock.patch("studies.mail._connect", side_effect=connected)):
+                    started = time.monotonic()
+                    made = self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
+                                     {"email": "bruno@example.org", "role": "runs_jobs"}, 201).json()
+                    self.assertLess(time.monotonic() - started, 1.7)
+                self.assertFalse(made["emailed"])
+                # Nor does it go out later, once the answer said it did not.
+                time.sleep(1.2)
+                self.assertEqual(server.mails, [])
+
+    def test_an_email_the_server_took_was_sent_however_it_says_goodbye(self):
+        self.with_mail(slow={"QUIT": 30})
         study_id = self.create()
         started = time.monotonic()
         made = self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
                          {"email": "bruno@example.org", "role": "runs_jobs"}, 201).json()
-        self.assertLess(time.monotonic() - started, 10)
-        self.assertFalse(made["emailed"])
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertTrue(made["emailed"])
+
+    def test_the_log_says_an_invitation_was_emailed_only_if_it_was(self):
+        server = self.with_mail()
+        study_id = self.create()
+        with self.assertLogs("studies.mail", logging.INFO) as logs:
+            self.invite(study_id)
+        self.assertIn("Invitation emailed", logs.output[0])
+        server.close()
+        with self.assertLogs("studies.mail", logging.INFO) as logs:
+            self.invite(study_id)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("did not take an invitation", logs.output[0])
 
     def test_names_cannot_add_recipients_or_headers(self):
         server = self.with_mail()

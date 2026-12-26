@@ -25,7 +25,6 @@ def upgrade() -> None:
     sa.Column('emailed', sa.Boolean(), nullable=False),
     sa.Column('used_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('join_request', sa.String(length=71), nullable=True),
-    sa.Column('used_by', sa.String(length=600), nullable=True),
     sa.Column('declined_at', sa.DateTime(timezone=True), nullable=True),
     sa.Column('canceled_at', sa.DateTime(timezone=True), nullable=True),
     sa.ForeignKeyConstraint(['study_id'], ['studies.study_id'], ondelete='CASCADE'),

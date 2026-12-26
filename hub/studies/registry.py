@@ -198,11 +198,20 @@ def _state(row: db.Invitation, now: datetime) -> str:
     return "sent" if row.emailed else "not_sent"
 
 
-def _open_invitations(study_id: str, now: datetime):
-    return select(func.count()).select_from(db.Invitation).where(
-        db.Invitation.study_id == study_id, db.Invitation.used_at.is_(None),
-        db.Invitation.declined_at.is_(None), db.Invitation.canceled_at.is_(None),
-        db.Invitation.expires_at > now)
+def _open(now: datetime) -> tuple:
+    """Not used, declined or cancelled, and still in time."""
+    return (db.Invitation.used_at.is_(None), db.Invitation.declined_at.is_(None),
+            db.Invitation.canceled_at.is_(None), db.Invitation.expires_at > now)
+
+
+def _close(session: Session, row: db.Invitation, now: datetime, **values) -> bool:
+    """Use, decline or cancel an invitation, only while it is open: when two of these
+    happen at once, the second changes nothing."""
+    closed = session.execute(
+        update(db.Invitation).where(db.Invitation.id == row.id, *_open(now)).values(**values),
+        execution_options={"synchronize_session": False})
+    session.refresh(row)
+    return closed.rowcount == 1
 
 
 def _proposers(session: Session, study_id: str, caller: Caller) -> db.Study:
@@ -218,8 +227,8 @@ def _study_title(study: db.Study) -> str:
 
 
 def invite(session: Session, study_id: str, body: dict, caller: Caller, editor: str,
-           now: datetime) -> tuple[dict, str]:
-    """A new invitation, and its secret, which is never kept: only its hash is."""
+           now: datetime) -> dict:
+    """A new invitation, with its link. The link's secret is never kept: only its hash is."""
     study = _proposers(session, study_id, caller)
     email, role = body.get("email"), body.get("role")
     if set(body) != {"email", "role"} or not isinstance(email, str) or role not in ROLES:
@@ -232,7 +241,9 @@ def invite(session: Session, study_id: str, body: dict, caller: Caller, editor: 
     if not editor:
         raise RegistryError(503, "the registry has no editor address for the invitation's "
                                  "link: set STUDIES_EDITOR_URL")
-    if session.scalar(_open_invitations(study_id, now)) >= MAX_OPEN_PER_STUDY:
+    not_used = session.scalar(select(func.count()).select_from(db.Invitation).where(
+        db.Invitation.study_id == study_id, *_open(now)))
+    if not_used >= MAX_OPEN_PER_STUDY:
         raise RegistryError(429, f"the study has {MAX_OPEN_PER_STUDY} invitations not used "
                                  "yet; cancel one, or wait for some to be used")
     sent_today = session.scalar(select(func.count()).select_from(db.Invitation).join(
@@ -250,7 +261,7 @@ def invite(session: Session, study_id: str, body: dict, caller: Caller, editor: 
     return {"invitation_id": row.id, "expires_at": _when(row.expires_at),
             "link": f"{editor.rstrip('/')}/#/invite/{study_id}/{secret}",
             "to": row.email, "role": role, "study": _study_title(study),
-            "inviter": _name_in(draft["proposer"]["binding_token"])}, secret
+            "inviter": _name_in(draft["proposer"]["binding_token"])}
 
 
 def mark_emailed(session: Session, invitation_id: int) -> None:
@@ -274,8 +285,9 @@ def cancel_invitation(session: Session, study_id: str, invitation_id: int, calle
     row = session.get(db.Invitation, invitation_id)
     if row is None or row.study_id != study_id:
         raise RegistryError(404, "no such invitation")
-    if row.canceled_at is None:
-        row.canceled_at, row.email = now, None
+    if not _close(session, row, now, canceled_at=now, email=None) and row.used_at is not None:
+        raise RegistryError(409, "the invitation was used already; refuse the join request "
+                                 "instead")
 
 
 def _secret_of(body: dict) -> str:
@@ -284,10 +296,16 @@ def _secret_of(body: dict) -> str:
     return body["secret"]
 
 
+def _by_secret(session: Session, secret: str) -> db.Invitation | None:
+    if not SECRET.fullmatch(secret):
+        return None
+    return session.scalar(select(db.Invitation).where(
+        db.Invitation.secret_hash == _secret_hash(secret)))
+
+
 def _valid(session: Session, study: db.Study, secret: str, now: datetime) -> db.Invitation:
     """The invitation the secret opens. Any other secret gets the same answer."""
-    row = (session.scalar(select(db.Invitation).where(
-        db.Invitation.secret_hash == _secret_hash(secret))) if SECRET.fullmatch(secret) else None)
+    row = _by_secret(session, secret)
     if (row is None or row.study_id != study.study_id
             or _state(row, now) not in ("sent", "not_sent")):
         raise RegistryError(404, NOT_VALID)
@@ -308,7 +326,8 @@ def open_invitation(session: Session, study_id: str, body: dict, now: datetime) 
 def decline_invitation(session: Session, study_id: str, body: dict, now: datetime) -> None:
     study = _study(session, study_id)
     row = _valid(session, study, _secret_of(body), now)
-    row.declined_at, row.email = now, None
+    if not _close(session, row, now, declined_at=now, email=None):
+        raise RegistryError(404, NOT_VALID)
 
 
 def invitations_for(session: Session, caller: Caller, now: datetime) -> list[dict]:
@@ -325,10 +344,11 @@ def invitations_for(session: Session, caller: Caller, now: datetime) -> list[dic
             if _state(row, now) in ("sent", "not_sent") and not _ended(study, now)]
 
 
-def _forget_addresses(session: Session, study_id: str, person: str) -> None:
+def _of_request(session: Session, study_id: str, digest: str, **values) -> None:
+    """Change the invitation that a join request used."""
     session.execute(update(db.Invitation).where(
-        db.Invitation.study_id == study_id, db.Invitation.used_by == person)
-        .values(email=None))
+        db.Invitation.study_id == study_id, db.Invitation.join_request == digest)
+        .values(**values))
 
 
 # Joining
@@ -367,24 +387,23 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
         if held.role != request.role:
             raise RegistryError(409, "another role needs an invitation")
     else:
-        row = (session.scalar(select(db.Invitation).where(
-            db.Invitation.secret_hash == _secret_hash(secret))) if SECRET.fullmatch(secret)
-            else None)
-        if (row is not None and row.used_at is not None and row.join_request == digest
-                and row.used_by == caller.person and held is not None and held.digest == digest):
+        row = _by_secret(session, secret)
+        if (row is not None and row.join_request == digest
+                and held is not None and held.digest == digest):
             # The same request again: the first answer may have been lost.
             return digest
         row = _valid(session, study, secret, now)
         if row.role != request.role:
             raise RegistryError(422, "the join request's role is not the invitation's")
-        used = session.execute(update(db.Invitation).where(
-            db.Invitation.id == row.id, db.Invitation.used_at.is_(None))
-            .values(used_at=now, join_request=digest, used_by=caller.person))
-        if used.rowcount != 1:
-            # Another request used it first.
+        if not _close(session, row, now, used_at=now, join_request=digest):
+            if row.join_request == digest:
+                # The same request, sent twice at once.
+                return digest
             raise RegistryError(404, NOT_VALID)
     if held is not None:
-        # New keys, or another role from a new invitation: the proposer looks again.
+        # New keys, or another role from a new invitation: the proposer looks again. The
+        # invitation stays with who used it, so its address is still beside their request.
+        _of_request(session, study_id, held.digest, join_request=digest)
         session.delete(held)
         session.flush()
     session.add(db.JoinRequest(digest=digest, study_id=study_id, person=caller.person,
@@ -417,7 +436,7 @@ def decide_join_request(session: Session, study_id: str, digest: str, caller: Ca
     row = session.get(db.JoinRequest, digest)
     if row is None or row.study_id != study_id:
         raise RegistryError(404, "no such join request")
-    _forget_addresses(session, study_id, row.person)
+    _of_request(session, study_id, digest, email=None)
     if accept:
         row.accepted = True
     else:
