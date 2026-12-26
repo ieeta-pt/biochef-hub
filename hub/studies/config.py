@@ -4,6 +4,7 @@ Secrets are read from files (the *_FILE settings), never from the variables them
 """
 
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote
 
 from pydantic import Field, field_validator
@@ -35,6 +36,21 @@ class Settings(BaseSettings):
     editor_origins: list[str] = Field(
         default=[], description="The editor's origins, which browsers may call from (CORS)."
     )
+
+    # Invitations: the editor's address their links open, and the mail server that sends
+    # them. With no host they are made all the same, and the proposer sends the link.
+    editor_url: str = Field(
+        "", description="The editor's address in invitation links. The first editor origin "
+        "if empty."
+    )
+    smtp_host: str = Field("", description="The mail server that sends invitations.")
+    smtp_port: int = Field(587, ge=1, le=65535)
+    smtp_tls: Literal["starttls", "tls", "none"] = "starttls"
+    smtp_user: str = ""
+    smtp_password_file: Path | None = Field(
+        None, description="A file holding the mail server's password."
+    )
+    mail_from: str = Field("", description="The address invitations come from.")
 
     # The coordinator's API
     internal_cert_file: Path | None = Field(

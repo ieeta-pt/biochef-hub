@@ -17,7 +17,7 @@ import logging
 import re
 import threading
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Annotated
 
 import jwt
@@ -61,6 +61,9 @@ class BindingError(ValueError):
 class Caller:
     issuer: str
     sub: str
+    # From the ID token, in lower case, unless it says it is not verified. Not part of
+    # who someone is: a binding token names the same person with or without one.
+    email: str | None = field(default=None, compare=False)
 
     @property
     def person(self) -> str:
@@ -150,7 +153,10 @@ class Issuers:
         nonce = claims.get("nonce")
         if not isinstance(nonce, str) or not LOGIN_NONCE.fullmatch(nonce):
             raise Unauthenticated("Not from the editor's login: no login nonce.")
-        return Caller(claims["iss"], claims["sub"])
+        email = claims.get("email")
+        if not isinstance(email, str) or claims.get("email_verified") is False:
+            email = None
+        return Caller(claims["iss"], claims["sub"], email.lower() if email else None)
 
     def check_binding(self, keys: dict, caller: Caller) -> None:
         """That keys' binding token ties these keys to the caller.
