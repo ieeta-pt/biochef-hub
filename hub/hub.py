@@ -261,6 +261,8 @@ def sitelist_cmd(args):
                     print(f"  {fingerprint}")
                 print(f"  member token: {node.entry['member_token']}, datasets: "
                       f"{', '.join(dataset['id'] for dataset in node.entry['datasets']) or 'none'}")
+                for warning in node.warnings:
+                    print(f"  warning: {warning}")
             return
         if args.sitelist_command == "build":
             document = build(args.nodes, args.output, args.private_key, args.days)

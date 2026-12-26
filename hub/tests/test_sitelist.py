@@ -5,6 +5,10 @@ Run from hub/: python -m unittest tests.test_sitelist
 
 import base64
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from mirror.mirror import MirrorError
+from sitelist import sitelist
 from sitelist.sitelist import SITE_LIST_REPOSITORY, SiteListError, build, check, publish, sign, verify
 from tests import test_mirror
 
@@ -116,6 +121,75 @@ class SiteListTest(unittest.TestCase):
             with self.subTest(change):
                 self.put("silo-a.json", {**SILO_A, **change})
                 self.refused("silo-a.json: ", message)
+
+    def test_a_dataset_described_in_full_reaches_the_list_unchanged(self):
+        described = {**SILO_A["datasets"][0], "data_type": "VCF", "references": ["GRCh38", "UCUM"],
+                     "use_conditions": [{"label": "Only for research on rare diseases.", "code": "DUO:0000042"},
+                                        {"label": "Name the node in what is published."}],
+                     "size": {"unit": "people", "from": 100, "to": 1000}}
+        self.put("silo-a.json", {**SILO_A, "datasets": [described]})
+        a, _ = check(self.nodes)
+        self.assertEqual(a.entry["datasets"], [described])
+        self.assertEqual(a.warnings, ())
+        raw, signature = sign(check(self.nodes), self.key, now=NOW)
+        listed = verify(raw, signature, self.key.public_key(), now=NOW)["nodes"][0]["datasets"]
+        self.assertEqual(listed, [described])
+        self.assertEqual(json.loads(raw)["v"], "biochef.site-list.v1")
+
+    def test_a_size_can_start_at_zero(self):
+        dataset = {**SILO_A["datasets"][0], "data_type": "FASTQ",
+                   "size": {"unit": "files", "from": 0, "to": 10}}
+        self.put("silo-a.json", {**SILO_A, "datasets": [dataset]})
+        self.assertEqual(check(self.nodes)[0].entry["datasets"], [dataset])
+
+    def test_a_description_that_says_too_much_or_too_little_is_refused(self):
+        a_dataset = {**SILO_A["datasets"][0], "data_type": "VCF"}
+        size = {"unit": "people", "from": 100, "to": 1000}
+        for change, message in (
+            ({"data_type": "SPREADSHEET"}, "data_type 'SPREADSHEET' is not a BioChef type"),
+            ({"data_type": "vcf"}, "data_type 'vcf' is not a BioChef type"),
+            ({"size": {**size, "from": 137, "to": 412}}, "size runs between powers of ten"),
+            ({"size": {**size, "from": 100, "to": 412}}, "size runs between powers of ten"),
+            ({"size": {**size, "from": 1000, "to": 100}}, "size to is not larger than from"),
+            ({"size": {**size, "from": 100, "to": 100}}, "size to is not larger than from"),
+            ({"size": {**size, "from": 0, "to": 0}}, "size.to: "),
+            ({"size": {**size, "from": 0, "to": 1}}, "size.to: "),
+            ({"size": {**size, "from": -10}}, "size.from: "),
+            ({"size": {**size, "from": 10.0}}, "size runs between powers of ten"),
+            ({"size": {**size, "from": 0.0}}, "size runs between powers of ten"),
+            ({"size": {**size, "to": 1000.0}}, "size runs between powers of ten"),
+            ({"size": {**size, "from": True}}, "size.from: "),
+            ({"size": {**size, "unit": "patients"}}, "size.unit: "),
+            ({"size": {"unit": "people", "from": 100}}, "'to' is a required property"),
+            ({"size": {**size, "exact": 137}}, "'exact' was unexpected"),
+            ({"references": ["GRCh38"] * 9}, "references: "),
+            ({"references": [" GRCh38"]}, "dataset silo-a-reads: one line of text"),
+            ({"references": ["x" * 65]}, "references[0]: "),
+            ({"use_conditions": [{"code": "DUO:0000042"}]}, "'label' is a required property"),
+            ({"use_conditions": [{"label": "two\nlines"}]}, "dataset silo-a-reads: one line of text"),
+            ({"use_conditions": [{"label": "ok", "code": "DUO:0000042 "}]}, "one line of text"),
+            ({"use_conditions": [{"label": "ok", "url": "https://example.org"}]}, "'url' was unexpected"),
+            ({"use_conditions": [{"label": "ok"}] * 9}, "use_conditions: "),
+            ({"count": 137}, "'count' was unexpected"),
+        ):
+            with self.subTest(change):
+                self.put("silo-a.json", {**SILO_A, "datasets": [{**a_dataset, **change}]})
+                self.refused("silo-a.json: ", message)
+
+    def test_a_list_is_read_without_the_rest_of_the_hub(self):
+        # The studies registry's image has only this folder and its own.
+        with tempfile.TemporaryDirectory() as alone:
+            shutil.copytree(Path(sitelist.__file__).parent, Path(alone, "sitelist"),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            read = subprocess.run([sys.executable, "-c", "from sitelist.sitelist import verify"],
+                                  cwd=alone, env={**os.environ, "PYTHONPATH": alone},
+                                  capture_output=True, text=True)
+        self.assertEqual(read.returncode, 0, read.stderr)
+
+    def test_a_file_from_before_still_passes_with_a_warning(self):
+        a, b = check(self.nodes)
+        self.assertEqual(a.warnings, ("dataset silo-a-reads has no data_type",))
+        self.assertEqual(b.warnings, ())
 
     def test_a_scope_is_needed_outside_none(self):
         self.put("silo-a.json", {name: value for name, value in SILO_A.items() if name != "member_token_scope"})

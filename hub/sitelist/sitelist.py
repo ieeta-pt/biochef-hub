@@ -41,6 +41,7 @@ DEFAULT_DAYS = 30
 
 BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 DIGEST = r"^sha256:[0-9a-f]{64}\Z"
+SIZE_UNITS = ["people", "samples", "records", "files"]
 SCOPES = {"openid", "offline_access", "ga4gh_passport_v1"}
 """What a node may ask of a member's token. Any other scope is a change here first."""
 
@@ -68,6 +69,36 @@ NODE_FILE = {
                     "id": {"type": "string", "pattern": r"^[A-Za-z0-9._:-]{1,128}\Z"},
                     "title": {"type": "string", "minLength": 1, "maxLength": 200},
                     "description": {"type": "string", "minLength": 1, "maxLength": 2000},
+                    "data_type": {"type": "string", "maxLength": 64},
+                    "references": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {"type": "string", "minLength": 1, "maxLength": 64},
+                    },
+                    "use_conditions": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["label"],
+                            "properties": {
+                                "label": {"type": "string", "minLength": 1, "maxLength": 300},
+                                "code": {"type": "string", "minLength": 1, "maxLength": 64},
+                            },
+                        },
+                    },
+                    "size": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["unit", "from", "to"],
+                        "properties": {
+                            "unit": {"enum": SIZE_UNITS},
+                            "from": {"type": "integer", "minimum": 0},
+                            # From 0 to 1 says almost as much as an exact number.
+                            "to": {"type": "integer", "minimum": 10},
+                        },
+                    },
                 },
             },
         },
@@ -90,6 +121,22 @@ class Node:
     signing_fingerprint: str
     encryption_fingerprint: str
     """As the node's own page shows them, for the reviewer to compare."""
+    warnings: tuple[str, ...] = ()
+    """What `check` says of a file it still takes."""
+
+
+def _types() -> set[str]:
+    # Not at the top: the studies registry's image has this module and not utils/, because
+    # it reads a signed list and never a node's file.
+    from utils.type_definitions import get_type_definitions
+    return {type_def["id"] for type_def in get_type_definitions()}
+
+
+def _power_of_ten(number: Any, or_zero: bool = False) -> bool:
+    # JSON Schema takes 10.0 for an integer, and the list would carry it as a float.
+    if type(number) is not int:
+        return False
+    return number == 0 and or_zero or str(number) == "1" + "0" * (len(str(number)) - 1)
 
 
 def _fingerprint(kind: str, key: Any) -> str:
@@ -156,8 +203,24 @@ def _read_node(path: Path) -> Node:
         raise SiteListError("; ".join(problems))
 
     texts = [("node", document["node"])]
+    warnings = []
     for dataset in document["datasets"]:
-        texts += [(f"dataset {dataset['id']}", dataset[name]) for name in ("title", "description") if name in dataset]
+        where = f"dataset {dataset['id']}"
+        texts += [(where, dataset[name]) for name in ("title", "description") if name in dataset]
+        texts += [(where, text) for text in dataset.get("references", [])]
+        texts += [(where, condition[name]) for condition in dataset.get("use_conditions", [])
+                  for name in ("label", "code") if name in condition]
+        if "data_type" not in dataset:
+            warnings.append(f"{where} has no data_type")
+        elif dataset["data_type"] not in _types():
+            problems.append(f"{where}: data_type {dataset['data_type']!r} is not a BioChef type")
+        size = dataset.get("size")
+        if size is not None:
+            # An exact number can say that one person is in the data.
+            if not _power_of_ten(size["from"], or_zero=True) or not _power_of_ten(size["to"]):
+                problems.append(f"{where}: size runs between powers of ten, as from 100 to 1000")
+            if size["to"] <= size["from"]:
+                problems.append(f"{where}: size to is not larger than from")
     problems += [f"{where}: one line of text, with no space around it"
                  for where, text in texts if not text.isprintable() or text != text.strip()]
     ids = [dataset["id"] for dataset in document["datasets"]]
@@ -181,7 +244,8 @@ def _read_node(path: Path) -> Node:
         raise SiteListError("; ".join(problems))
 
     entry = {name: value for name, value in document.items() if name not in ("v", "encryption_key_fingerprint")}
-    return Node(entry, _fingerprint("ed25519", signing_key), _fingerprint("x25519", encryption_key))
+    return Node(entry, _fingerprint("ed25519", signing_key), _fingerprint("x25519", encryption_key),
+                tuple(warnings))
 
 
 def check(directory: str | Path) -> list[Node]:
