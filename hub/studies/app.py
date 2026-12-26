@@ -21,7 +21,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from studies import db, registry
+from studies import db, mail, registry
 from studies.auth import CurrentMember, Issuers
 from studies.config import Settings
 from studies.sites import NoSiteList, SiteList
@@ -76,6 +76,8 @@ def _health(app: FastAPI) -> None:
 def members_app(settings: Settings, database: db.Database | None = None) -> FastAPI:
     if not settings.oidc_audience:
         raise RuntimeError("STUDIES_OIDC_AUDIENCE is required: the editor's client id")
+    if settings.smtp_host and not settings.mail_from:
+        raise RuntimeError("STUDIES_MAIL_FROM is required with STUDIES_SMTP_HOST")
     app = FastAPI(title="BioChef studies registry", version="1",
                   summary="Studies, from draft to their nodes' decisions, for their members.")
     app.state.settings = settings
@@ -90,6 +92,7 @@ def members_app(settings: Settings, database: db.Database | None = None) -> Fast
     _health(app)
     router = APIRouter(prefix=API)
     keep = settings.keep_ended_days
+    editor = settings.editor_url or (settings.editor_origins[0] if settings.editor_origins else "")
 
     def run(request: Request, work):
         with request.app.state.db.session() as session:
@@ -110,20 +113,55 @@ def members_app(settings: Settings, database: db.Database | None = None) -> Fast
         return run(request, lambda s: registry.study_view(s, study_id, member))
 
     @router.get("/studies/{study_id}/draft",
-                summary="The draft, for anyone logged in while the study is open to join requests")
+                summary="The draft, for who is in the study or waits to be accepted")
     def draft(request: Request, member: CurrentMember, study_id: StudyId) -> dict:
         return run(request, lambda s: registry.read_draft(s, study_id, member))
 
-    @router.post("/studies/{study_id}/joining", status_code=204,
-                 summary="Open or close the study to join requests")
-    def joining(request: Request, member: CurrentMember, study_id: StudyId,
+    @router.post("/studies/{study_id}/invitations", status_code=201,
+                 summary="The proposer invites someone by email")
+    def invite(request: Request, member: CurrentMember, study_id: StudyId,
+               body: Document) -> dict:
+        made, _secret = run(request, lambda s: registry.invite(s, study_id, body, member,
+                                                               editor, now()))
+        # Sent once the invitation is kept, with no transaction open.
+        emailed = bool(settings.smtp_host) and mail.send(settings, mail.Invitation(
+            to=made["to"], study=made["study"], inviter=made["inviter"], role=made["role"],
+            link=made["link"], expires_at=datetime.fromisoformat(made["expires_at"])))
+        if emailed:
+            run(request, lambda s: registry.mark_emailed(s, made["invitation_id"]))
+        return {"invitation_id": made["invitation_id"], "expires_at": made["expires_at"],
+                "link": made["link"], "emailed": emailed}
+
+    @router.get("/studies/{study_id}/invitations", summary="The study's invitations")
+    def invitations(request: Request, member: CurrentMember, study_id: StudyId) -> list[dict]:
+        return run(request, lambda s: registry.invitations(s, study_id, member, now()))
+
+    @router.delete("/studies/{study_id}/invitations/{invitation_id}", status_code=204,
+                   summary="The proposer cancels an invitation")
+    def cancel(request: Request, member: CurrentMember, study_id: StudyId,
+               invitation_id: int) -> None:
+        run(request, lambda s: registry.cancel_invitation(s, study_id, invitation_id, member,
+                                                          now()))
+
+    @router.post("/studies/{study_id}/invitations/open",
+                 summary="What an invitation is for, without using it")
+    def open_(request: Request, _member: CurrentMember, study_id: StudyId,
+              body: Document) -> dict:
+        return run(request, lambda s: registry.open_invitation(s, study_id, body, now()))
+
+    @router.post("/studies/{study_id}/invitations/decline", status_code=204,
+                 summary="Decline an invitation")
+    def decline(request: Request, _member: CurrentMember, study_id: StudyId,
                 body: Document) -> None:
-        if not isinstance(body.get("open"), bool) or set(body) != {"open"}:
-            raise registry.RegistryError(422, 'the body is {"open": true} or {"open": false}')
-        run(request, lambda s: registry.set_joining(s, study_id, member, body["open"]))
+        run(request, lambda s: registry.decline_invitation(s, study_id, body, now()))
+
+    @router.get("/invitations",
+                summary="The invitations waiting for the caller's verified email")
+    def waiting(request: Request, member: CurrentMember) -> list[dict]:
+        return run(request, lambda s: registry.invitations_for(s, member, now()))
 
     @router.post("/studies/{study_id}/join-requests", status_code=201,
-                 summary="Ask to join, with a join request signed with the person's own key")
+                 summary="Join with an invitation, or file new keys, signed with them")
     def join(request: Request, member: CurrentMember, study_id: StudyId, body: Document) -> dict:
         issuers = request.app.state.issuers
         digest = run(request, lambda s: registry.file_join_request(s, study_id, body, member,

@@ -8,14 +8,19 @@ import base64
 import copy
 import hashlib
 import json
+import logging
 import os
+import socket
+import socketserver
 import tempfile
 import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from email import message_from_bytes, policy
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 import jwt
 import requests
@@ -34,7 +39,7 @@ from sqlalchemy import MetaData, Table, create_engine, insert, text
 
 from sitelist.sitelist import build as build_site_list
 from sitelist.sitelist import publish as publish_site_list
-from studies import db, documents, registry
+from studies import db, documents, mail, registry
 from studies.__main__ import MIGRATIONS, answers_over_tls, migrate, mutual_tls
 from studies.app import API, INTERNAL, internal_app, members_app
 from studies.config import Settings
@@ -177,6 +182,54 @@ class Person:
         return {"member": member_id, **keys}
 
 
+class MailServer:
+    """A mail server, enough of one for smtplib: it keeps every email it takes, with its
+    recipients. One that hangs takes the connection and never answers; a slow one waits
+    before each answer."""
+
+    def __init__(self, hangs=False, slow=0):
+        self.mails, self.recipients = [], []
+        server = self
+
+        class Handler(socketserver.StreamRequestHandler):
+            def handle(self):
+                if hangs:
+                    time.sleep(30)
+                    return
+                def say(text):
+                    time.sleep(slow)
+                    self.wfile.write(text.encode() + b"\r\n")
+                say("220 mail.example.org")
+                while line := self.rfile.readline():
+                    verb = line.decode().strip().upper()
+                    if verb.startswith(("EHLO", "HELO")):
+                        say("250 mail.example.org")
+                    elif verb.startswith("RCPT TO:"):
+                        server.recipients.append(line.decode().strip()[8:])
+                        say("250 ok")
+                    elif verb == "DATA":
+                        say("354 go on")
+                        data = b""
+                        while (part := self.rfile.readline()) != b".\r\n":
+                            data += part
+                        server.mails.append(message_from_bytes(data, policy=policy.default))
+                        say("250 taken")
+                    elif verb == "QUIT":
+                        say("221 bye")
+                        return
+                    else:
+                        say("250 ok")
+
+        socketserver.ThreadingTCPServer.daemon_threads = True
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 class Node:
     def __init__(self, name):
         self.name = name
@@ -295,10 +348,17 @@ class StudiesTest(unittest.TestCase):
                             "role": role, **person.keys(), "at": "2026-12-18T10:05:00Z",
                             **changes})
 
+    def invite(self, study_id, role="runs_jobs", email="someone@example.org"):
+        """Ana invites someone, and the secret from the link the email carries."""
+        made = self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
+                         {"email": email, "role": role}, 201).json()
+        return made["link"].rsplit("/", 1)[1]
+
     def join(self, person, study_id, role="runs_jobs", accept=True):
         request = self.join_request(person, study_id, role)
-        digest = self.call(person, "POST", f"/studies/{study_id}/join-requests", request,
-                           201).json()["digest"]
+        secret = self.invite(study_id, role, f"{person.sub}@example.org")
+        digest = self.call(person, "POST", f"/studies/{study_id}/join-requests",
+                           {"join_request": request, "secret": secret}, 201).json()["digest"]
         if accept:
             self.call(self.ana, "POST", f"/studies/{study_id}/join-requests/{digest}/accept",
                       status=204)
@@ -414,6 +474,7 @@ class StudiesTest(unittest.TestCase):
     def test_a_join_request_is_the_persons_own(self):
         study_id = self.create()
         request = self.join_request(self.bruno, study_id)
+        secret = self.invite(study_id)
         path = f"/studies/{study_id}/join-requests"
         for person, body, status, message in (
             (self.bruno, {**request, "role": "receives_results"}, 422, "not signed with the key it carries"),
@@ -422,9 +483,12 @@ class StudiesTest(unittest.TestCase):
             (self.ana, self.join_request(self.ana, study_id), 409, "in the study already"),
         ):
             with self.subTest(message):
-                self.assertIn(message, self.call(person, "POST", path, body, status).text)
-        digest = self.call(self.bruno, "POST", path, request, 201).json()["digest"]
-        self.assertEqual(self.call(self.bruno, "POST", path, request, 201).json()["digest"], digest)
+                self.assertIn(message, self.call(person, "POST", path,
+                                                 {"join_request": body, "secret": secret},
+                                                 status).text)
+        body = {"join_request": request, "secret": secret}
+        digest = self.call(self.bruno, "POST", path, body, 201).json()["digest"]
+        self.assertEqual(self.call(self.bruno, "POST", path, body, 201).json()["digest"], digest)
         # Bruno sees his own; Ana sees every one; Mallory none.
         self.assertEqual(len(self.call(self.bruno, "GET", path, status=200).json()), 1)
         self.call(self.mallory, "GET", path, status=404)
@@ -434,7 +498,8 @@ class StudiesTest(unittest.TestCase):
         self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
         # New keys mean the proposer looks again.
         self.bruno = Person(self.issuer, "bruno")
-        self.call(self.bruno, "POST", path, self.join_request(self.bruno, study_id), 201)
+        self.call(self.bruno, "POST", path,
+                  {"join_request": self.join_request(self.bruno, study_id)}, 201)
         self.assertFalse(self.call(self.ana, "GET", path, status=200).json()[0]["accepted"])
 
     def test_refused_or_withdrawn_join_requests_are_deleted(self):
@@ -449,15 +514,16 @@ class StudiesTest(unittest.TestCase):
             self.assertEqual(session.scalars(db.select_one()).all(), [1])
             self.assertEqual(session.query(db.JoinRequest).count(), 0)
 
-    def test_a_closed_study_takes_no_join_request_and_hides_its_draft(self):
+    def test_without_an_invitation_nobody_sees_the_draft_or_joins(self):
         study_id = self.create()
-        self.call(self.mallory, "GET", f"/studies/{study_id}/draft", status=200)
-        self.call(self.bruno, "POST", f"/studies/{study_id}/joining", {"open": False}, 403)
-        self.call(self.ana, "POST", f"/studies/{study_id}/joining", {"open": False}, 204)
         self.call(self.mallory, "GET", f"/studies/{study_id}/draft", status=404)
-        self.assertIn("closed", self.call(self.bruno, "POST", f"/studies/{study_id}/join-requests",
-                                          self.join_request(self.bruno, study_id), 409).text)
+        self.assertIn("not valid", self.call(
+            self.mallory, "POST", f"/studies/{study_id}/join-requests",
+            {"join_request": self.join_request(self.mallory, study_id)}, 404).text)
+        self.call(self.ana, "POST", f"/studies/{study_id}/joining", {"open": True}, 404)
         self.call(self.ana, "GET", f"/studies/{study_id}/draft", status=200)
+        self.assertNotIn("open_to_join", self.call(self.ana, "GET", f"/studies/{study_id}",
+                                                   status=200).json())
 
     # Versions
 
@@ -910,9 +976,10 @@ class StudiesTest(unittest.TestCase):
             return self.call(self.ana, "GET", f"/studies/{study_id}",
                              status=200).json()["workflows"][0]["added_by"]
         self.assertEqual(added_by(), "m-02")
-        # Asking again, with the same keys, puts him back to waiting for the proposer.
+        # Asking again, with the same keys and role, puts him back to waiting for the proposer.
         self.call(self.bruno, "POST", f"/studies/{study_id}/join-requests",
-                  self.join_request(self.bruno, study_id, "receives_results"), 201)
+                  {"join_request": self.join_request(self.bruno, study_id,
+                                                     at="2026-12-18T12:00:00Z")}, 201)
         self.assertIsNone(added_by())
         self.call(self.bruno, "DELETE", f"/studies/{study_id}/join-requests/mine", status=204)
         self.assertIsNone(added_by())
@@ -968,6 +1035,331 @@ class StudiesTest(unittest.TestCase):
         self.assertIn("ended", self.call(self.bruno, "POST",
                                          f"{path}/{other.json()['digest']}/ask", status=409).text)
         self.assertEqual(self.pending(), [])
+
+    # Invitations
+
+    def with_mail(self, hangs=False, slow=0):
+        """The members' API with a mail server that sends invitations."""
+        server = MailServer(hangs, slow)
+        self.addCleanup(server.close)
+        self.members = TestClient(members_app(self.settings.model_copy(update={
+            "smtp_host": "127.0.0.1", "smtp_port": server.port, "smtp_tls": "none",
+            "mail_from": "studies@example.org"}), self.database))
+        return server
+
+    def waiting(self, person, **claims):
+        token = person.id_token(**claims)
+        answer = self.members.get(API + "/invitations", headers={"Authorization": f"Bearer {token}"})
+        self.assertEqual(answer.status_code, 200, answer.text)
+        return answer.json()
+
+    def invitation_rows(self):
+        with self.database.session() as session:
+            return [(row.email, row.used_at is not None) for row in
+                    session.query(db.Invitation).order_by(db.Invitation.id)]
+
+    def test_from_an_emailed_invitation_to_confirmation(self):
+        server = self.with_mail()
+        draft = self.draft(name="Allele frequencies in adults",
+                           proposer=self.named_keys(self.ana, "Researcher A"))
+        study_id = self.call(self.ana, "POST", "/studies", draft, 201).json()["study_id"]
+        path = f"/studies/{study_id}"
+        made = self.call(self.ana, "POST", f"{path}/invitations",
+                         {"email": "Bruno@Example.org", "role": "runs_jobs"}, 201).json()
+        self.assertTrue(made["emailed"])
+        self.assertEqual(self.call(self.ana, "GET", f"{path}/invitations",
+                                   status=200).json()[0]["state"], "sent")
+        self.assertEqual(server.recipients, ["<bruno@example.org>"])
+        email = server.mails[0]
+        self.assertEqual(email["Subject"],
+                         'Researcher A invites you to the study "Allele frequencies in adults"')
+        body = email.get_content()
+        until = datetime.fromisoformat(made["expires_at"])
+        self.assertIn(f"It works once, until {until.day} {mail.MONTHS[until.month - 1]} {until.year}.", body)
+        self.assertIn("Your role You can run workflows in the study's nodes", body)
+        self.assertIn("If you do not know Researcher A, you can ignore this email.", body)
+        link = next(line for line in body.splitlines() if line.startswith("Open the invitation: "))
+        self.assertEqual(link.split(": ", 1)[1], made["link"])
+        self.assertTrue(made["link"].startswith(f"{EDITOR_ORIGIN}/#/invite/{study_id}/"))
+        secret = made["link"].rsplit("/", 1)[1]
+        self.assertEqual(len(base64.urlsafe_b64decode(secret + "=")), 32)
+
+        self.assertEqual(self.waiting(self.bruno, email="BRUNO@example.org"), [
+            {"name": "Allele frequencies in adults", "invited_by": "Researcher A",
+             "expires_at": made["expires_at"]}])
+        opened = self.call(self.bruno, "POST", f"{path}/invitations/open", {"secret": secret},
+                           200).json()
+        self.assertEqual((opened["draft"], opened["role"], opened["invited_by"]),
+                         (draft, "runs_jobs", "Researcher A"))
+        # Opening does not use it, nor does it let anyone read the draft.
+        self.call(self.bruno, "GET", f"{path}/draft", status=404)
+        request = self.join_request(self.bruno, study_id)
+        # His ID token has his email, and his binding token does not: he is the same person.
+        answer = self.members.post(API + f"{path}/join-requests",
+                                   json={"join_request": request, "secret": secret},
+                                   headers={"Authorization": "Bearer " + self.bruno.id_token(
+                                       email="bruno@example.org")})
+        self.assertEqual(answer.status_code, 201, answer.text)
+        digest = answer.json()["digest"]
+        self.call(self.bruno, "GET", f"{path}/draft", status=200)
+        self.assertEqual(self.waiting(self.bruno, email="bruno@example.org"), [])
+        listed = self.call(self.ana, "GET", f"{path}/invitations", status=200).json()
+        self.assertEqual({k: listed[0][k] for k in ("email", "role", "state", "join_request")},
+                         {"email": "bruno@example.org", "role": "runs_jobs", "state": "used",
+                          "join_request": digest})
+        self.assertNotIn("secret", json.dumps(listed))
+        self.call(self.ana, "POST", f"{path}/join-requests/{digest}/accept", status=204)
+        self.assertIsNone(self.call(self.ana, "GET", f"{path}/invitations",
+                                    status=200).json()[0]["email"])
+
+    def test_who_invites_and_what_an_invitation_takes(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}/invitations"
+        self.call(self.bruno, "POST", path, {"email": "carla@example.org", "role": "runs_jobs"}, 403)
+        self.call(self.bruno, "GET", path, status=403)
+        for body in ({"email": "carla@example.org"}, {"email": "carla@example.org", "role": "admin"},
+                     {"email": "carla@example.org", "role": "runs_jobs", "extra": 1},
+                     {"email": "not an address", "role": "runs_jobs"},
+                     {"email": "carla@example.org, mallory@example.org", "role": "runs_jobs"},
+                     {"email": "carla@example.org\r\nBcc: mallory@example.org", "role": "runs_jobs"}):
+            with self.subTest(body):
+                self.call(self.ana, "POST", path, body, 422)
+        made = self.call(self.ana, "POST", path, {"email": "Carla@Example.org", "role": "runs_jobs"},
+                         201).json()
+        self.assertFalse(made["emailed"])
+        self.assertEqual(self.call(self.ana, "GET", path, status=200).json()[0]["state"], "not_sent")
+        self.assertEqual(self.invitation_rows(), [("carla@example.org", False)])
+        nowhere = TestClient(members_app(self.settings.model_copy(update={"editor_origins": []}),
+                                         self.database))
+        answer = nowhere.post(API + path, json={"email": "carla@example.org", "role": "runs_jobs"},
+                              headers=self.ana.headers)
+        self.assertEqual(answer.status_code, 503, answer.text)
+        self.assertIn("STUDIES_EDITOR_URL", answer.text)
+
+    def test_an_invitation_works_once_for_its_study_role_and_week(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}"
+        secret = self.invite(study_id)
+        joins = f"{path}/join-requests"
+        request = self.join_request(self.bruno, study_id)
+        other_study = self.call(self.ana, "POST", "/studies", self.draft(goal="Another"),
+                                201).json()["study_id"]
+        self.assertIn("not valid", self.call(self.bruno, "POST", f"/studies/{other_study}/join-requests",
+                                             {"join_request": self.join_request(self.bruno, other_study),
+                                              "secret": secret}, 404).text)
+        self.assertIn("role is not the invitation's", self.call(
+            self.bruno, "POST", joins, {"join_request": self.join_request(
+                self.bruno, study_id, "receives_results"), "secret": secret}, 422).text)
+        in_eight_days = datetime.now(timezone.utc) + timedelta(days=8)
+        with mock.patch("studies.app.now", return_value=in_eight_days):
+            late = self.call(self.bruno, "POST", joins, {"join_request": request, "secret": secret},
+                             404).json()
+            self.call(self.bruno, "POST", f"{path}/invitations/open", {"secret": secret}, 404)
+        digest = self.call(self.bruno, "POST", joins, {"join_request": request, "secret": secret},
+                           201).json()["digest"]
+        # The same request again answers the same; another one, or another person, does not.
+        self.assertEqual(self.call(self.bruno, "POST", joins,
+                                   {"join_request": request, "secret": secret}, 201).json()["digest"],
+                         digest)
+        self.assertEqual(self.call(self.bruno, "POST", joins, {"join_request": self.join_request(
+            self.bruno, study_id, at="2026-12-18T12:00:00Z"), "secret": secret}, 404).json(), late)
+        self.assertEqual(self.call(self.carla, "POST", joins, {"join_request": self.join_request(
+            self.carla, study_id), "secret": secret}, 404).json(), late)
+        self.assertEqual(late, {"detail": "this invitation is not valid"})
+        # Cancelled, or for a study that has ended.
+        canceled = self.invite(study_id)
+        number = self.call(self.ana, "GET", f"{path}/invitations", status=200).json()[-1]["invitation_id"]
+        self.call(self.bruno, "DELETE", f"{path}/invitations/{number}", status=403)
+        self.call(self.ana, "DELETE", f"{path}/invitations/{number}", status=204)
+        self.assertEqual(self.call(self.carla, "POST", joins, {"join_request": self.join_request(
+            self.carla, study_id), "secret": canceled}, 404).json(), late)
+        self.call(self.carla, "POST", f"{path}/invitations/open", {"secret": canceled}, 404)
+        valid = self.invite(study_id)
+        self.ended(study_id)
+        self.assertIn("ended", self.call(self.carla, "POST", joins, {"join_request": self.join_request(
+            self.carla, study_id), "secret": valid}, 409).text)
+        self.assertIn("ended", self.call(self.ana, "POST", f"{path}/invitations",
+                                         {"email": "carla@example.org", "role": "runs_jobs"}, 409).text)
+        self.call(self.mallory, "POST", f"{path}/invitations/open", {"secret": "x" * 43}, 404)
+
+    def test_two_requests_at_once_with_one_secret_make_one(self):
+        study_id = self.create()
+        secret = self.invite(study_id)
+        clients = [TestClient(members_app(self.settings, self.database)) for _ in range(2)]
+        answers = [None, None]
+
+        def join(index, person):
+            answers[index] = clients[index].post(
+                API + f"/studies/{study_id}/join-requests",
+                json={"join_request": self.join_request(person, study_id), "secret": secret},
+                headers=person.headers)
+        # Both have found the invitation valid before either uses it.
+        both = threading.Barrier(2, timeout=5)
+        valid = registry._valid
+
+        def found(*args):
+            row = valid(*args)
+            both.wait()
+            return row
+        threads = [threading.Thread(target=join, args=(i, p))
+                   for i, p in enumerate((self.bruno, self.carla))]
+        with mock.patch("studies.registry._valid", side_effect=found):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        # The second waits for the first to finish, and then finds the invitation used.
+        self.assertEqual(sorted(a.status_code for a in answers), [201, 404],
+                         [a.text for a in answers])
+        with self.database.session() as session:
+            self.assertEqual(session.query(db.JoinRequest).count(), 1)
+
+    def test_new_keys_need_no_new_invitation(self):
+        study_id = self.create()
+        joins = f"/studies/{study_id}/join-requests"
+        self.join(self.bruno, study_id, accept=False)
+        for accepted in (False, True):
+            if accepted:
+                digest = self.call(self.ana, "GET", joins, status=200).json()[0]["digest"]
+                self.call(self.ana, "POST", f"{joins}/{digest}/accept", status=204)
+            self.bruno = Person(self.issuer, "bruno")
+            self.call(self.bruno, "POST", joins,
+                      {"join_request": self.join_request(self.bruno, study_id)}, 201)
+            listed = self.call(self.ana, "GET", joins, status=200).json()
+            self.assertEqual([r["accepted"] for r in listed], [False])
+            self.assertEqual(listed[0]["join_request"]["signing_key"], self.bruno.jwk)
+        self.assertIn("another role needs an invitation", self.call(
+            self.bruno, "POST", joins, {"join_request": self.join_request(
+                self.bruno, study_id, "receives_results")}, 409).text)
+        # A secret sent with new keys is checked and used up all the same.
+        secret = self.invite(study_id)
+        self.bruno = Person(self.issuer, "bruno")
+        self.call(self.bruno, "POST", joins, {"join_request": self.join_request(self.bruno, study_id),
+                                              "secret": "y" * 43}, 404)
+        self.call(self.bruno, "POST", joins, {"join_request": self.join_request(self.bruno, study_id),
+                                              "secret": secret}, 201)
+        self.assertEqual(self.call(self.ana, "GET", f"/studies/{study_id}/invitations",
+                                   status=200).json()[-1]["state"], "used")
+
+    def test_a_mail_server_that_never_answers_holds_nobody_up(self):
+        self.with_mail(hangs=True)
+        study_id = self.create()
+        answer = {}
+
+        def invite():
+            started = time.monotonic()
+            answer["made"] = self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
+                                       {"email": "bruno@example.org", "role": "runs_jobs"}, 201)
+            answer["took"] = time.monotonic() - started
+        thread = threading.Thread(target=invite)
+        thread.start()
+        time.sleep(1)
+        started = time.monotonic()
+        self.call(self.carla, "POST", "/studies", self.draft(self.carla), 201)
+        self.assertLess(time.monotonic() - started, 2)
+        thread.join()
+        self.assertLess(answer["took"], 10)
+        self.assertFalse(answer["made"].json()["emailed"])
+        self.assertEqual(self.call(self.ana, "GET", f"/studies/{study_id}/invitations",
+                                   status=200).json()[0]["state"], "not_sent")
+
+    def test_a_slow_mail_server_is_given_up_on_in_all(self):
+        self.with_mail(slow=2)
+        study_id = self.create()
+        started = time.monotonic()
+        made = self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
+                         {"email": "bruno@example.org", "role": "runs_jobs"}, 201).json()
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertFalse(made["emailed"])
+
+    def test_names_cannot_add_recipients_or_headers(self):
+        server = self.with_mail()
+        self.assertIn("one line", self.call(self.ana, "POST", "/studies", self.draft(
+            name="Allele\r\nBcc: mallory@example.org"), 422).text)
+        draft = self.draft(goal="Counts\r\nBcc: mallory@example.org",
+                           proposer=self.named_keys(self.ana, "Ana\r\nBcc: mallory@example.org\u202e"))
+        study_id = self.call(self.ana, "POST", "/studies", draft, 201).json()["study_id"]
+        self.call(self.ana, "POST", f"/studies/{study_id}/invitations",
+                  {"email": "bruno@example.org", "role": "runs_jobs"}, 201)
+        self.assertEqual(server.recipients, ["<bruno@example.org>"])
+        email = server.mails[0]
+        self.assertIsNone(email["Bcc"])
+        self.assertEqual(email["Subject"],
+                         'Ana Bcc: mallory@example.org invites you to the study '
+                         '"Counts Bcc: mallory@example.org"')
+        self.assertNotIn("\nBcc:", email.get_content())
+
+    def test_the_secret_is_kept_neither_in_the_logs_nor_the_database(self):
+        self.with_mail()
+        study_id = self.create()
+        path = f"/studies/{study_id}"
+        with self.assertLogs(level=logging.DEBUG) as logs:
+            logging.getLogger("studies").info("logs are read")
+            secret = self.invite(study_id)
+            self.call(self.bruno, "POST", f"{path}/invitations/open", {"secret": secret}, 200)
+            self.call(self.bruno, "POST", f"{path}/join-requests",
+                      {"join_request": self.join_request(self.bruno, study_id), "secret": secret}, 201)
+            declined = self.invite(study_id)
+            self.call(self.carla, "POST", f"{path}/invitations/decline", {"secret": declined}, 204)
+        for text_ in (secret, declined):
+            self.assertNotIn(text_, "\n".join(logs.output))
+        with self.database.engine.connect() as connection:
+            for table in db.Base.metadata.sorted_tables:
+                for row in connection.execute(table.select()):
+                    for value in row:
+                        held = value if isinstance(value, bytes) else str(value).encode()
+                        for text_ in (secret, declined):
+                            self.assertNotIn(text_.encode(), held, table.name)
+
+    def test_the_address_goes_once_it_is_not_needed(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}"
+
+        def addresses():
+            return [row["email"] for row in self.call(self.ana, "GET", f"{path}/invitations",
+                                                      status=200).json()]
+        _, confirmed = self.join(self.bruno, study_id, accept=False)
+        _, refused = self.join(self.carla, study_id, accept=False)
+        declined, _, _ = (self.invite(study_id, email=f"{n}@example.org") for n in ("d", "c", "e"))
+        self.assertEqual(addresses(), ["bruno@example.org", "carla@example.org", "d@example.org",
+                                       "c@example.org", "e@example.org"])
+        self.call(self.ana, "POST", f"{path}/join-requests/{confirmed}/accept", status=204)
+        self.call(self.ana, "POST", f"{path}/join-requests/{refused}/refuse", status=204)
+        self.call(self.mallory, "POST", f"{path}/invitations/decline", {"secret": declined}, 204)
+        self.call(self.ana, "DELETE", f"{path}/invitations/4", status=204)
+        self.assertEqual(addresses(), [None, None, None, None, "e@example.org"])
+        later = datetime.now(timezone.utc) + timedelta(days=7, minutes=1)
+        with self.database.session() as session:
+            registry.expire(session, later)
+        self.assertEqual(addresses(), [None] * 5)
+        with mock.patch("studies.app.now", return_value=later):
+            self.assertEqual([row["state"] for row in self.call(
+                self.ana, "GET", f"{path}/invitations", status=200).json()],
+                ["used", "used", "declined", "canceled", "expired"])
+
+    def test_waiting_invitations_need_a_verified_email(self):
+        study_id = self.create()
+        self.invite(study_id, email="bruno@example.org")
+        self.assertEqual(self.waiting(self.bruno), [])
+        self.assertEqual(self.waiting(self.bruno, email="bruno@example.org", email_verified=False), [])
+        self.assertEqual(self.waiting(self.mallory, email="mallory@example.org"), [])
+        self.assertEqual(len(self.waiting(self.bruno, email="Bruno@EXAMPLE.org",
+                                          email_verified=True)), 1)
+
+    def test_how_many_invitations(self):
+        studies = [self.create()] + [self.call(self.ana, "POST", "/studies", self.draft(
+            goal=f"Count reads {n}"), 201).json()["study_id"] for n in (2, 3)]
+        for n in range(registry.MAX_OPEN_PER_STUDY):
+            self.invite(studies[0], email=f"p{n}@example.org")
+        body = {"email": "one-more@example.org", "role": "runs_jobs"}
+        self.assertIn("not used yet", self.call(self.ana, "POST", f"/studies/{studies[0]}/invitations",
+                                                body, 429).text)
+        self.call(self.ana, "DELETE", f"/studies/{studies[0]}/invitations/1", status=204)
+        self.invite(studies[0], email="again@example.org")
+        for n in range(registry.MAX_PER_PERSON_A_DAY - registry.MAX_OPEN_PER_STUDY - 1):
+            self.invite(studies[1], email=f"q{n}@example.org")
+        self.assertIn("24 hours", self.call(self.ana, "POST", f"/studies/{studies[2]}/invitations",
+                                            body, 429).text)
 
     # The migration
 
