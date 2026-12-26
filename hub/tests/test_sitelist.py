@@ -147,6 +147,7 @@ class SiteListTest(unittest.TestCase):
             ({"size": {**size, "from": 100, "to": 412}}, "size runs between powers of ten"),
             ({"size": {**size, "from": 1000, "to": 100}}, "size to is not larger than from"),
             ({"size": {**size, "from": 100, "to": 100}}, "size to is not larger than from"),
+            ({"size": {**size, "from": 0, "to": 0}}, "size.to: "),
             ({"size": {**size, "from": -10}}, "size.from: "),
             ({"size": {**size, "from": 10.0}}, "size runs between powers of ten"),
             ({"size": {**size, "from": 0.0}}, "size runs between powers of ten"),
