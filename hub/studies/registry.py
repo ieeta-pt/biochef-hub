@@ -10,6 +10,7 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
+import jwt
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
@@ -25,10 +26,24 @@ class RegistryError(Exception):
         self.detail = detail
 
 
+def _too_deep(value: Any) -> bool:
+    """Whether JSON has more than MAX_LEVELS levels. A few hundred can be kept but not sent
+    back, and then nobody opens the study again."""
+    level = [value]
+    for _ in range(documents.MAX_LEVELS):
+        level = [inner for outer in level if isinstance(outer, (dict, list))
+                 for inner in (outer.values() if isinstance(outer, dict) else outer)]
+        if not level:
+            return False
+    return True
+
+
 def parse(model: type[BaseModel], raw: Any) -> BaseModel:
     """The document checked against its model. The raw document stays what is kept."""
     if not isinstance(raw, dict):
         raise RegistryError(422, "not a JSON object")
+    if _too_deep(raw):
+        raise RegistryError(422, f"the document has more than {documents.MAX_LEVELS} levels")
     try:
         return model.model_validate(raw)
     except ValidationError as failure:
@@ -60,10 +75,14 @@ def _study(session: Session, study_id: str) -> db.Study:
 
 def _keys_of(session: Session, study: db.Study, caller: Caller) -> tuple[str, dict] | None:
     """The caller's place in the study and the keys they joined with, if they are in it."""
-    if study.proposer == caller.person:
+    return _place(session, study, caller.person)
+
+
+def _place(session: Session, study: db.Study, person: str) -> tuple[str, dict] | None:
+    if study.proposer == person:
         return "proposer", _loaded(study.draft)["proposer"]
     request = session.scalar(select(db.JoinRequest).where(
-        db.JoinRequest.study_id == study.study_id, db.JoinRequest.person == caller.person))
+        db.JoinRequest.study_id == study.study_id, db.JoinRequest.person == person))
     if request is None:
         return None
     return ("member" if request.accepted else "pending"), _loaded(request.document)
@@ -95,6 +114,16 @@ def _version(session: Session, study_id: str, version: int) -> db.Version:
     if row is None:
         raise RegistryError(404, "no such version")
     return row
+
+
+def _runs_jobs_in(version: dict, keys: dict) -> str | None:
+    """The member name of whoever has these keys and runs jobs in the version, if anyone."""
+    return next((entry["member"] for entry in version["members"]
+                 if "signing_key" in entry and _same_keys(entry, keys)), None)
+
+
+def _when(moment: datetime | None) -> str | None:
+    return db.utc(moment).isoformat() if moment is not None else None
 
 
 def _ended(study: db.Study, now: datetime) -> bool:
@@ -328,9 +357,7 @@ def add_workflow(session: Session, study_id: str, raw: dict, caller: Caller,
         raise RegistryError(409, "the study has ended")
     body = parse(documents.AddWorkflow, raw)
     row = _version(session, study_id, body.study_version)
-    document = _loaded(row.document)
-    if not any("signing_key" in entry and _same_keys(entry, keys)
-               for entry in document["members"]):
+    if _runs_jobs_in(_loaded(row.document), keys) is None:
         raise RegistryError(403, "only a member of this version who runs jobs adds a workflow")
     digest = documents.digest(raw["workflow"])
     held = session.scalar(select(db.Workflow).where(
@@ -338,11 +365,39 @@ def add_workflow(session: Session, study_id: str, raw: dict, caller: Caller,
     if held is not None:
         if held.study_version != body.study_version:
             raise RegistryError(409, f"the workflow was added to version {held.study_version}")
+        if held.withdrawn:
+            raise RegistryError(409, "the workflow was withdrawn")
+        # Sent again, it keeps its name and drawing, and a request once made stays made.
+        if body.ask and held.asked_at is None:
+            held.asked_at = now
         return digest
     session.add(db.Workflow(study_id=study_id, study_version=body.study_version, digest=digest,
                             document=_stored(raw["workflow"]), added_by=caller.person,
-                            withdrawn=False, stored_at=now))
+                            withdrawn=False, stored_at=now,
+                            about=_stored(raw["about"]) if body.about is not None else None,
+                            asked_at=now if body.ask else None))
     return digest
+
+
+def ask_workflow(session: Session, study_id: str, digest: str, caller: Caller,
+                 now: datetime) -> None:
+    """Ask the nodes to approve a workflow that was only shared with the study."""
+    study = _study(session, study_id)
+    keys = _member_of(session, study, caller)
+    row = session.scalar(select(db.Workflow).where(
+        db.Workflow.study_id == study_id, db.Workflow.digest == digest))
+    if row is None:
+        raise RegistryError(404, "no such workflow")
+    if _runs_jobs_in(_loaded(_version(session, study_id, row.study_version).document),
+                     keys) is None:
+        raise RegistryError(403, "only a member of the workflow's version who runs jobs asks "
+                                 "its nodes")
+    if _ended(study, now):
+        raise RegistryError(409, "the study has ended")
+    if row.withdrawn:
+        raise RegistryError(409, "the workflow was withdrawn")
+    if row.asked_at is None:
+        row.asked_at = now
 
 
 def withdraw_workflow(session: Session, study_id: str, digest: str, caller: Caller) -> None:
@@ -406,7 +461,8 @@ def study_view(session: Session, study_id: str, caller: Caller) -> dict:
             db.Acceptance.study_id == study_id, db.Acceptance.version == row.version)
             .order_by(db.Acceptance.member)).all()
         versions.append({
-            "version": row.version, "digest": row.digest, "study_version": document,
+            "version": row.version, "digest": row.digest, "stored_at": _when(row.stored_at),
+            "study_version": document,
             "acceptances": [_loaded(a.document) for a in acceptances],
             "nodes": _per_node([n["node"] for n in document["nodes"]],
                                _decisions(session, study_id, row.digest)),
@@ -414,10 +470,16 @@ def study_view(session: Session, study_id: str, caller: Caller) -> dict:
     workflows = []
     for row in session.scalars(select(db.Workflow).where(db.Workflow.study_id == study_id)
                                .order_by(db.Workflow.stored_at)).all():
-        version = session.get(db.Version, (study_id, row.study_version))
-        nodes = [n["node"] for n in _loaded(version.document)["nodes"]]
+        version = _loaded(session.get(db.Version, (study_id, row.study_version)).document)
+        nodes = [n["node"] for n in version["nodes"]]
+        adder = _place(session, study, row.added_by)
         workflows.append({"digest": row.digest, "study_version": row.study_version,
                           "withdrawn": row.withdrawn, "workflow": _loaded(row.document),
+                          "about": _loaded(row.about) if row.about is not None else None,
+                          # Their name in that version, never their login; None once gone.
+                          "added_by": (_runs_jobs_in(version, adder[1])
+                                       if adder and adder[0] != "pending" else None),
+                          "added_at": _when(row.stored_at), "asked_at": _when(row.asked_at),
                           "nodes": _per_node(nodes, _decisions(session, study_id, row.digest))})
     return {"study_id": study_id, "role": place[0], "open_to_join": study.open_to_join,
             "draft": _loaded(study.draft), "versions": versions, "workflows": workflows,
@@ -434,10 +496,28 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
     listed = []
     for study, role in sorted(out, key=lambda pair: db.utc(pair[0].created_at)):
         latest = _latest(session, study.study_id)
+        draft = _loaded(study.draft)
+        # The latest version's name, start and nodes for its members, or the draft's while
+        # there is none. Someone still waiting to be accepted sees the draft's.
+        current = _loaded(latest.document) if latest and role != "pending" else {}
         listed.append({"study_id": study.study_id, "goal": study.goal, "role": role,
+                       "name": current.get("name") or draft.get("name"),
+                       "starts_at": current.get("starts_at") or draft.get("starts_at"),
+                       "nodes": [node["node"] for node in (current or draft)["nodes"]],
+                       "proposer_name": _name_in(draft["proposer"]["binding_token"]),
                        "latest_version": latest.version if latest else None,
                        "ends_at": db.utc(study.ends_at).isoformat() if study.ends_at else None})
     return listed
+
+
+def _name_in(token: str) -> str | None:
+    """The name LS Login put in the proposer's binding token, which was checked when the
+    draft came in. None if it carries none."""
+    try:
+        name = jwt.decode(token, options={"verify_signature": False}).get("name")
+    except jwt.InvalidTokenError:
+        return None
+    return name if isinstance(name, str) else None
 
 
 # The coordinator's side
@@ -472,7 +552,8 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
             continue
         pending.append({"kind": "study", "study_id": version.study_id,
                         "version": version.version, "digest": version.digest})
-    for row in session.scalars(select(db.Workflow).where(db.Workflow.withdrawn.is_(False))
+    for row in session.scalars(select(db.Workflow).where(db.Workflow.withdrawn.is_(False),
+                                                         db.Workflow.asked_at.is_not(None))
                                .order_by(db.Workflow.stored_at)).all():
         if (row.study_id, row.study_version) in live and (row.study_id, row.digest) not in decided:
             pending.append({"kind": "workflow", "study_id": row.study_id,
@@ -517,7 +598,9 @@ def acceptances_for(session: Session, study_id: str, version: int, node: str) ->
 
 
 def workflow_for(session: Session, digest: str, node: str) -> dict:
-    for row in session.scalars(select(db.Workflow).where(db.Workflow.digest == digest)).all():
+    # One its nodes were not asked about yet is not theirs to read.
+    for row in session.scalars(select(db.Workflow).where(
+            db.Workflow.digest == digest, db.Workflow.asked_at.is_not(None))).all():
         if session.get(db.VersionNode, (row.study_id, row.study_version, node)) is not None:
             return _loaded(row.document)
     raise RegistryError(404, "no such workflow for this node")

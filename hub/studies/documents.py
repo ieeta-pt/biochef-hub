@@ -14,6 +14,7 @@ import base64
 import binascii
 import hashlib
 import re
+import unicodedata
 from datetime import datetime
 from typing import Annotated, Any, Literal, Self
 
@@ -49,6 +50,9 @@ MAX_TEXT_CHARS = 4_000
 MAX_TOKEN_CHARS = 16_384
 MAX_SEALED_TOKEN_CHARS = 16_384
 MAX_WORKFLOW_NODES = 1_000
+MAX_NAME_CHARS = 200
+MAX_CANVAS_BYTES = 256 * 1024
+MAX_LEVELS = 64
 
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 MemberId = Annotated[str, StringConstraints(min_length=1, max_length=MAX_ID_CHARS)]
@@ -56,6 +60,25 @@ NodeName = Annotated[str, StringConstraints(min_length=1, max_length=MAX_ID_CHAR
 Text = Annotated[str, StringConstraints(max_length=MAX_TEXT_CHARS)]
 Token = Annotated[str, StringConstraints(min_length=1, max_length=MAX_TOKEN_CHARS)]
 Subject = Annotated[str, StringConstraints(min_length=1, max_length=255)]
+
+# Control, format and line or paragraph separators: what can break a name over lines or
+# change the order it reads in (U+202E). The agent keeps the same out of the names it shows.
+HIDDEN = {"Cc", "Cf", "Zl", "Zp"}
+
+
+def _plain_name(value: str) -> str:
+    if value != value.strip():
+        raise ValueError("a name has no spaces around it")
+    if any(unicodedata.category(char) in HIDDEN for char in value):
+        raise ValueError("a name is one line, with no control or invisible characters")
+    return value
+
+
+Name = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=MAX_NAME_CHARS),
+    AfterValidator(_plain_name),
+]
 
 
 def _says_its_zone(value: str) -> str:
@@ -135,7 +158,9 @@ class Draft(Signed):
     """What the proposer signs first. The study ID is the SHA-256 of it, signature included."""
 
     schema_: Literal[DRAFT_SCHEMA] = Field(alias="schema")
+    name: Name | None = None
     goal: Text
+    starts_at: Timestamp | None = Field(None, description="To be read only: no node holds to it.")
     nodes: list[DraftNode] = Field(min_length=1, max_length=MAX_NODES)
     proposer: Keys
     created_at: Timestamp
@@ -186,7 +211,9 @@ class StudyVersion(Signed):
     study_id: Digest
     version: int = Field(ge=1)
     previous_digest: Digest | None = None
+    name: Name | None = None
     goal: Text
+    starts_at: Timestamp | None = Field(None, description="To be read only: no node holds to it.")
     members: list[Member | ResultMember] = Field(min_length=1, max_length=MAX_MEMBERS)
     nodes: list[StudyNode] = Field(min_length=1, max_length=MAX_NODES)
     output_rules: OutputRules
@@ -288,11 +315,33 @@ class Workflow(Signed):
     edges: list[WorkflowEdge] = Field(max_length=MAX_WORKFLOW_NODES * 4)
 
 
+def _small_canvas(value: dict) -> dict:
+    try:
+        size = len(canonical(value))
+    except rfc8785.CanonicalizationError:
+        raise ValueError("the canvas is not plain JSON") from None
+    if size > MAX_CANVAS_BYTES:
+        raise ValueError(f"the canvas is over {MAX_CANVAS_BYTES} bytes")
+    return value
+
+
+class About(BaseModel):
+    """How the editor shows a workflow. Neither signed nor in its digest."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    name: Name
+    canvas: Annotated[dict[str, Any], AfterValidator(_small_canvas)]
+
+
 class AddWorkflow(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     study_version: int
     workflow: Workflow
+    about: About | None = None
+    # False keeps the workflow in the study without asking its nodes yet.
+    ask: bool = Field(True, strict=True)
 
 
 class VersionDecision(Signed):

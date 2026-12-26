@@ -174,6 +174,12 @@ def members_app(settings: Settings, database: db.Database | None = None) -> Fast
         digest = run(request, lambda s: registry.add_workflow(s, study_id, body, member, now()))
         return {"digest": digest}
 
+    @router.post("/studies/{study_id}/workflows/{digest}/ask", status_code=204,
+                 summary="Ask the nodes to approve a workflow shared with the study")
+    def ask(request: Request, member: CurrentMember, study_id: StudyId,
+            digest: DigestPath) -> None:
+        run(request, lambda s: registry.ask_workflow(s, study_id, digest, member, now()))
+
     @router.post("/studies/{study_id}/workflows/{digest}/withdraw", status_code=204,
                  summary="Withdraw a workflow from new jobs")
     def withdraw_workflow(request: Request, member: CurrentMember, study_id: StudyId,

@@ -20,6 +20,8 @@ from pathlib import Path
 import jwt
 import requests
 import uvicorn
+from alembic import command
+from alembic.config import Config
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -28,12 +30,12 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey
 from cryptography.x509.oid import NameOID
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import MetaData, Table, create_engine, insert, text
 
 from sitelist.sitelist import build as build_site_list
 from sitelist.sitelist import publish as publish_site_list
 from studies import db, documents, registry
-from studies.__main__ import answers_over_tls, migrate, mutual_tls
+from studies.__main__ import MIGRATIONS, answers_over_tls, migrate, mutual_tls
 from studies.app import API, INTERNAL, internal_app, members_app
 from studies.config import Settings
 from studies.sites import NoSiteList, SiteList
@@ -755,6 +757,273 @@ class StudiesTest(unittest.TestCase):
         with self.database.session() as session:
             for table in (db.Version, db.VersionNode, db.JoinRequest, db.Acceptance):
                 self.assertEqual(session.query(table).count(), 0, table.__tablename__)
+
+    # A study's name and dates, a workflow's name and drawing, and asking its nodes later
+
+    CANVAS = {"nodes": [{"id": "2", "position": {"x": 120.5, "y": 40}}], "viewport": {"zoom": 1}}
+
+    def named_keys(self, person, name):
+        """Keys whose binding token carries the person's name, as LS Login's profile gives it."""
+        nonce = documents.member_keys_nonce(person.jwk, person.result_key)
+        return {**person.keys(), "binding_token": person.issuer.token(person.sub, nonce,
+                                                                      lifetime=60, name=name)}
+
+    def listed(self, person):
+        return self.call(person, "GET", "/studies", status=200).json()
+
+    def pending(self, node="silo-a"):
+        return [(p["kind"], p["digest"]) for p in self.internal.get(
+            f"{INTERNAL}/nodes/{node}/pending").json()["pending_approvals"]]
+
+    def add(self, person, study_id, status=201, **body):
+        return self.call(person, "POST", f"/studies/{study_id}/workflows",
+                         {"study_version": 1, "workflow": self.WORKFLOW, **body}, status)
+
+    def ended(self, study_id):
+        with self.database.session() as session:
+            session.get(db.Study, study_id).ends_at = datetime.now(timezone.utc) - timedelta(days=1)
+
+    def test_the_list_shows_the_name_dates_nodes_and_proposer(self):
+        draft = self.draft(name="Allele frequency", starts_at="2027-01-04T09:00:00Z",
+                           proposer=self.named_keys(self.ana, "Ana Silva"))
+        study_id = self.call(self.ana, "POST", "/studies", draft, 201).json()["study_id"]
+        self.joined = {self.ana: draft["proposer"]}
+        listed = self.listed(self.ana)
+        self.assertEqual({k: listed[0][k] for k in ("name", "starts_at", "nodes", "proposer_name")},
+                         {"name": "Allele frequency", "starts_at": "2027-01-04T09:00:00Z",
+                          "nodes": ["silo-a", "silo-b"], "proposer_name": "Ana Silva"})
+        ana = [{"member": "m-01", **self.joined[self.ana]}]
+        path = f"/studies/{study_id}/versions"
+        # A version with its own name and nodes is what the list shows from then on.
+        v1 = self.version(study_id, members=ana, name="Allele frequency, Europe",
+                          nodes=[{"node": "silo-b", "encryption_key": self.b.fingerprint,
+                                  "datasets": ["b-reads"]}])
+        digest = self.call(self.ana, "POST", path, v1, 201).json()["digest"]
+        self.assertEqual({k: self.listed(self.ana)[0][k] for k in ("name", "starts_at", "nodes")},
+                         {"name": "Allele frequency, Europe", "starts_at": "2027-01-04T09:00:00Z",
+                          "nodes": ["silo-b"]})
+        # One with no name gives the draft's back.
+        self.call(self.ana, "POST", path, self.version(study_id, 2, digest, members=ana), 201)
+        self.assertEqual(self.listed(self.ana)[0]["name"], "Allele frequency")
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual([datetime.fromisoformat(v["stored_at"]).tzinfo for v in view["versions"]],
+                         [timezone.utc, timezone.utc])
+
+    def test_a_study_with_no_name_lists_none(self):
+        self.study()
+        listed = self.listed(self.ana)[0]
+        self.assertEqual((listed["name"], listed["starts_at"], listed["proposer_name"]),
+                         (None, None, None))
+
+    def test_a_name_is_one_plain_line(self):
+        for name in ("", "Two\nlines", " Allele frequency", "Allele frequency ", "x" * 201,
+                     "Allele\u202efrequency", "Allele\u200bfrequency", "Allele\u2028frequency",
+                     "Allele\tfrequency"):
+            with self.subTest(name=name):
+                self.call(self.ana, "POST", "/studies", self.draft(name=name), 422)
+        self.call(self.ana, "POST", "/studies", self.draft(starts_at="2027-01-04T09:00:00"), 422)
+        self.call(self.ana, "POST", "/studies", self.draft(name="x" * 200), 201)
+        study_id, _, digest = self.study()
+        for name in ("Two\nlines", "Allele\u202efrequency"):
+            with self.subTest(version=name):
+                self.call(self.ana, "POST", f"/studies/{study_id}/versions",
+                          self.version(study_id, 2, digest, name=name), 422)
+
+    def test_a_name_changed_after_signing_is_refused(self):
+        draft = self.draft(name="Allele frequency")
+        self.assertIn("not signed", self.call(self.ana, "POST", "/studies",
+                                              {**draft, "name": "Something else"}, 422).text)
+        study_id, _, digest = self.study()
+        v2 = self.version(study_id, 2, digest, name="Allele frequency")
+        self.assertIn("not signed", self.call(self.ana, "POST", f"/studies/{study_id}/versions",
+                                              {**v2, "name": "Something else"}, 422).text)
+        self.assertIn("not signed", self.call(self.ana, "POST", f"/studies/{study_id}/versions",
+                                              {**v2, "starts_at": "2027-01-01T00:00:00Z"}, 422).text)
+
+    def test_someone_still_waiting_sees_the_draft(self):
+        study_id, _, digest = self.study()
+        self.join(self.mallory, study_id, accept=False)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions",
+                  self.version(study_id, 2, digest, name="Rare variants"), 201)
+        self.assertEqual(self.listed(self.bruno)[0]["name"], "Rare variants")
+        self.assertIsNone(self.listed(self.mallory)[0]["name"])
+
+    # A workflow's name and drawing
+
+    def test_about_is_kept_as_sent_and_is_not_in_the_digest(self):
+        study_id, _, _ = self.study()
+        about = {"name": "Allele frequency", "canvas": self.CANVAS}
+        digest = self.add(self.bruno, study_id, about=about).json()["digest"]
+        self.assertEqual(digest, documents.digest(self.WORKFLOW))
+        # Sent again, by anyone, it keeps the first name and drawing.
+        again = {"name": "Renamed", "canvas": {}}
+        self.assertEqual(self.add(self.ana, study_id, about=again).json()["digest"], digest)
+        workflow = self.call(self.carla, "GET", f"/studies/{study_id}", status=200).json()["workflows"][0]
+        self.assertEqual(workflow["about"], about)
+        self.assertEqual(workflow["added_by"], "m-02")
+        self.assertEqual(workflow["asked_at"], workflow["added_at"])
+        self.assertEqual(datetime.fromisoformat(workflow["added_at"]).tzinfo, timezone.utc)
+        # Nodes get the workflow alone.
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-a/workflows/{digest}").json(),
+                         self.WORKFLOW)
+
+    def test_about_is_checked(self):
+        study_id, _, _ = self.study()
+        big = {"name": "Big", "canvas": {"blob": "x" * documents.MAX_CANVAS_BYTES}}
+        for about, message in (
+            (big, "over 262144 bytes"),
+            ({"name": "A", "canvas": {}, "author": "Ana"}, "Extra inputs are not permitted"),
+            ({"name": "A"}, "Field required"),
+            ({"name": "Two\nlines", "canvas": {}}, "one line"),
+            ({"name": "A", "canvas": []}, "valid dictionary"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.add(self.bruno, study_id, 422, about=about).text)
+        self.add(self.bruno, study_id, 422, ask="yes")
+        just_under = {"name": "Big", "canvas": {"blob": "x" * (documents.MAX_CANVAS_BYTES - 11)}}
+        self.assertEqual(len(documents.canonical(just_under["canvas"])), documents.MAX_CANVAS_BYTES)
+        self.add(self.bruno, study_id, about=just_under)
+
+    def test_a_document_nested_too_deep_is_refused(self):
+        """Kept, it could not be sent back, and nobody would open the study again."""
+        def nested(levels):
+            value = "x"
+            for _ in range(levels):
+                value = {"a": value}
+            return value
+        study_id, _, _ = self.study()
+        tool = self.WORKFLOW["nodes"][1]
+        deep = {"nodes": [{**tool, "data": {**tool["data"], "paramValues": nested(300)}}], "edges": []}
+        self.assertIn("levels", self.add(self.bruno, study_id, 422, workflow=deep).text)
+        self.assertIn("levels", self.add(self.bruno, study_id, 422,
+                                         about={"name": "Deep", "canvas": nested(300)}).text)
+        about = {"name": "Not so deep", "canvas": nested(50)}
+        self.add(self.bruno, study_id, about=about)
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual(view["workflows"][0]["about"], about)
+
+    def test_added_by_is_gone_once_that_person_is_not_in_the_study(self):
+        study_id, _, _ = self.study()
+        self.add(self.bruno, study_id)
+
+        def added_by():
+            return self.call(self.ana, "GET", f"/studies/{study_id}",
+                             status=200).json()["workflows"][0]["added_by"]
+        self.assertEqual(added_by(), "m-02")
+        # Asking again, with the same keys, puts him back to waiting for the proposer.
+        self.call(self.bruno, "POST", f"/studies/{study_id}/join-requests",
+                  self.join_request(self.bruno, study_id, "receives_results"), 201)
+        self.assertIsNone(added_by())
+        self.call(self.bruno, "DELETE", f"/studies/{study_id}/join-requests/mine", status=204)
+        self.assertIsNone(added_by())
+
+    # Asking the nodes
+
+    def test_a_workflow_shared_without_asking_reaches_no_node_until_asked(self):
+        study_id, _, version = self.study()
+        digest = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        self.assertEqual(self.pending(), [("study", version)])
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-a/workflows/{digest}").status_code, 404)
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertIsNone(view["workflows"][0]["asked_at"])
+        # The member who shared it, or another who runs jobs, asks.
+        self.call(self.ana, "POST", f"/studies/{study_id}/workflows/{digest}/ask", status=204)
+        self.assertEqual(self.pending(), [("study", version), ("workflow", digest)])
+        asked = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()["workflows"][0]["asked_at"]
+        self.call(self.bruno, "POST", f"/studies/{study_id}/workflows/{digest}/ask", status=204)
+        self.assertEqual(self.call(self.ana, "GET", f"/studies/{study_id}", status=200)
+                         .json()["workflows"][0]["asked_at"], asked)
+        # Sending it again with ask false never takes the request back.
+        self.add(self.bruno, study_id, ask=False)
+        self.assertEqual(self.pending(), [("study", version), ("workflow", digest)])
+
+    def test_sending_it_again_without_ask_false_asks(self):
+        study_id, _, version = self.study()
+        digest = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        self.add(self.bruno, study_id, ask=False)
+        self.assertEqual(self.pending("silo-b"), [("study", version)])
+        self.add(self.bruno, study_id)
+        self.assertEqual(self.pending("silo-b"), [("study", version), ("workflow", digest)])
+
+    def test_a_withdrawn_workflow_is_not_taken_again(self):
+        study_id, _, version = self.study()
+        digest = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        self.call(self.bruno, "POST", f"/studies/{study_id}/workflows/{digest}/withdraw", status=204)
+        for ask in (True, False):
+            self.assertIn("withdrawn", self.add(self.bruno, study_id, 409, ask=ask).text)
+        self.assertEqual(self.pending(), [("study", version)])
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-a/workflows/{digest}").status_code, 404)
+
+    def test_who_cannot_ask(self):
+        study_id, _, _ = self.study()
+        digest = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        path = f"/studies/{study_id}/workflows"
+        self.call(self.mallory, "POST", f"{path}/{digest}/ask", status=404)
+        self.call(self.carla, "POST", f"{path}/{digest}/ask", status=403)
+        self.call(self.ana, "POST", f"{path}/sha256:{'7' * 64}/ask", status=404)
+        self.call(self.ana, "POST", f"{path}/{digest}/withdraw", status=204)
+        self.assertIn("withdrawn", self.call(self.bruno, "POST", f"{path}/{digest}/ask", status=409).text)
+        other = self.add(self.bruno, study_id, ask=False, workflow={**self.WORKFLOW, "edges": []})
+        self.ended(study_id)
+        self.assertIn("ended", self.call(self.bruno, "POST",
+                                         f"{path}/{other.json()['digest']}/ask", status=409).text)
+        self.assertEqual(self.pending(), [])
+
+    # The migration
+
+    def test_the_migration_keeps_every_workflow_asked(self):
+        self.members.close()
+        self.internal.close()
+        self.database.engine.dispose()
+        url = os.environ.get("STUDIES_TEST_DATABASE_URL")
+        if url:
+            engine = create_engine(url)
+            with engine.begin() as connection:
+                connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+            engine.dispose()
+        else:
+            url = f"sqlite:///{self.folder}/made-with-0001.db"
+        config = Config()
+        config.set_main_option("script_location", str(MIGRATIONS))
+        config.attributes["url"] = url
+        command.upgrade(config, "0001")
+
+        draft = self.draft()
+        study_id = documents.study_id_of(draft)
+        v1 = self.version(study_id, members=[{"member": "m-01", **draft["proposer"]}])
+        added = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        engine = create_engine(url)
+        tables = MetaData()
+        table = lambda name: Table(name, tables, autoload_with=engine)  # noqa: E731
+        with engine.begin() as connection:
+            connection.execute(insert(table("studies")).values(
+                study_id=study_id, draft=documents.canonical(draft), proposer=f"{self.issuer.url}#ana",
+                goal="Count reads", open_to_join=True, created_at=added,
+                ends_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+                delete_after=datetime(2030, 2, 1, tzinfo=timezone.utc)))
+            connection.execute(insert(table("versions")).values(
+                study_id=study_id, version=1, digest=documents.version_digest(v1),
+                document=documents.canonical(v1), stored_at=added))
+            for node in ("silo-a", "silo-b"):
+                connection.execute(insert(table("version_nodes")).values(
+                    study_id=study_id, version=1, node=node))
+            connection.execute(insert(table("workflows")).values(
+                study_id=study_id, study_version=1, digest=documents.digest(self.WORKFLOW),
+                document=documents.canonical(self.WORKFLOW), added_by=f"{self.issuer.url}#ana",
+                withdrawn=False, stored_at=added))
+        engine.dispose()
+        migrate(self.settings.model_copy(update={"database_url": url}))
+
+        self.database = db.Database(db.make_engine(url))
+        self.addCleanup(self.database.engine.dispose)
+        self.members = TestClient(members_app(self.settings, self.database))
+        self.internal = TestClient(internal_app(self.settings, self.database, self.sites))
+        digest = documents.digest(self.WORKFLOW)
+        self.assertIn(("workflow", digest), self.pending())
+        workflow = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()["workflows"][0]
+        self.assertEqual((workflow["added_by"], workflow["about"]), ("m-01", None))
+        self.assertEqual(datetime.fromisoformat(workflow["asked_at"]), added)
+        self.assertEqual(workflow["added_at"], workflow["asked_at"])
 
 
 class SiteListReaderTest(unittest.TestCase):

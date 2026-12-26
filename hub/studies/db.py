@@ -122,6 +122,10 @@ class Workflow(Base):
     added_by: Mapped[str] = mapped_column(String(600))
     withdrawn: Mapped[bool] = mapped_column(Boolean, default=False)
     stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The editor's name and drawing of it, as sent: neither signed nor in the digest.
+    about: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    # When its nodes were asked to approve it. Until then they are not shown it.
+    asked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Decision(Base):
