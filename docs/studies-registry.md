@@ -1,6 +1,6 @@
 # Studies registry
 
-The studies registry keeps every study for its whole life: the draft, the join requests, the versions, the acceptances, the workflows and the nodes' signed decisions. A study's life is in `docs/studies.md` of [biochef-infra](https://github.com/ieeta-pt/biochef-infra).
+The studies registry keeps every study for its whole life: the draft, the invitations, the join requests, the versions, the acceptances, the workflows and the nodes' signed decisions. A study's life is in `docs/studies.md` of [biochef-infra](https://github.com/ieeta-pt/biochef-infra).
 
 Members use it from the editor. The coordinator reads it to pass each node its documents, and passes the nodes' signed decisions back into it. Jobs and results stay with the coordinator. Agents never reach the registry.
 
@@ -27,9 +27,14 @@ Every call carries the member's ID token from the editor's login, checked as the
 |---|---|
 | `GET /studies` | The studies the member proposed, joined or asked to join, each with its `name`, `starts_at` and `nodes` (from the latest version, or from the draft before there is one and for someone still waiting to be accepted) and `proposer_name` (the `name` in the proposer's binding token, or `null`) |
 | `POST /studies` | Anyone: stores a signed draft and answers the study ID |
-| `GET /studies/{id}/draft` | Anyone logged in while the study is open to join requests, then its members |
-| `POST /studies/{id}/joining` | The proposer: `{"open": false}` closes the study to join requests, `true` opens it |
-| `POST /studies/{id}/join-requests` | Anyone: a join request signed with their own key. A new one from the same person replaces theirs, and the proposer looks again |
+| `GET /studies/{id}/draft` | Who is in the study or waits to be accepted. Who holds an invitation opens it instead |
+| `POST /studies/{id}/invitations` | The proposer: `{"email": "…", "role": "runs_jobs"}`, or `receives_results`. Answers `{invitation_id, expires_at, link, emailed}` (below) |
+| `GET /studies/{id}/invitations` | The proposer: each with `invitation_id`, `email` (`null` once deleted), `role`, `state`, `sent_at`, `expires_at`, `used_at` and `join_request`, the digest of the join request of who used it, also after they send new keys. Never the secret |
+| `DELETE /studies/{id}/invitations/{invitation_id}` | The proposer: cancels it. One used already answers 409: its join request is refused instead |
+| `POST /studies/{id}/invitations/open` | Anyone logged in, with `{"secret": "…"}`: the draft, the role, `invited_by` (the name in the proposer's binding token, or `null`) and `expires_at`. It does not use the invitation |
+| `POST /studies/{id}/invitations/decline` | Anyone logged in, with `{"secret": "…"}`: the invitation is declined, and the proposer sees it |
+| `GET /invitations` | The invitations not used yet for the email in the caller's ID token, unless the token says `email_verified: false`: each study's `name` (or its goal), `invited_by` and `expires_at`. Neither the draft nor the secret |
+| `POST /studies/{id}/join-requests` | `{"join_request": {…}, "secret": "…"}`: a join request signed with the person's own key, with an invitation's secret, which it uses up. Without a secret, only who has a join request in the study already, with the same role: new keys replace theirs, and the proposer looks again |
 | `GET /studies/{id}/join-requests` | The proposer sees every one, anyone else only their own |
 | `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own. It is deleted |
 | `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
@@ -41,6 +46,16 @@ Every call carries the member's ID token from the editor's login, checked as the
 | `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out. Each version also has `stored_at`, and each workflow `about`, `added_by` (the member name of who added it in that version, never their login, and `null` once they are no longer in the study), `added_at` and `asked_at` (`null` until its nodes are asked) |
 
 A study someone is not in answers 404, as one that doesn't exist does.
+
+### Invitations
+
+Nobody joins a study by knowing its ID: the proposer invites them by email. The registry makes a secret of 32 random bytes in base64url for each invitation and keeps only its SHA-256. The link is `<editor>/#/invite/<study_id>/<secret>`: the secret is after the `#`, so a browser opening the page sends it to no server. The link comes back only in the answer that makes the invitation, so the proposer can send it by hand if the email does not go.
+
+An invitation works once, for its study and its role, for 7 days. Using it and keeping the join request happen in one transaction, so two join requests with one secret make one. When two things happen to it at once, such as using it and cancelling it, only the first counts. The same join request sent again with the secret it used answers the same digest and changes nothing, since the first answer may have been lost. A wrong secret, or one used, declined, cancelled or past its time, always answers 404, `this invitation is not valid`. Once the study has ended no invitation is made, and none is used: 409.
+
+`state` is `sent`, `not_sent` (no mail server, or one that failed), `used`, `declined`, `expired` or `canceled`. At most 50 not used yet in a study, and 100 made by one person in 24 hours: 429 past that. The address is checked for its form and kept in lower case. It is deleted once the person who used the invitation is accepted or refused, once the invitation is declined or cancelled, and once its time is over, in the hourly pass that deletes ended studies. The invitation stays, without it.
+
+The email is plain text in English, sent once the invitation is kept and with no transaction open. Sending takes at most 8 seconds in all, then the invitation is `not_sent`. The study's name (its goal, if it has none) and the inviter's go in on one line each, so nothing in them adds a header or a recipient.
 
 ### Sharing a workflow before asking its nodes
 
@@ -101,7 +116,7 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 
 - **Every document:** at most 64 levels of nested JSON. One with a few hundred could be kept but not sent back, and nobody could open the study again.
 - **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling. A name, if any, is one plain line.
-- **Join requests:** for this study, while it is open; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
+- **Join requests:** for this study, with a valid invitation of the same role, or from someone with a join request there already and the same role; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
 - **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
 - **Acceptances:** by the member themselves, signed with the key they joined with, for that version's digest, with one sealed token for each node it names, if any. Tokens and licences only for nodes the version names. A later one replaces an earlier one. None after the study ends.
@@ -110,6 +125,8 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 ## Settings
 
 Every variable starts with `STUDIES_`. `.env.example` lists them. Secrets come from files.
+
+The invitation links open `STUDIES_EDITOR_URL`, or the first of `STUDIES_EDITOR_ORIGINS`; with neither, making an invitation answers 503. Emails go through `STUDIES_SMTP_HOST`, `STUDIES_SMTP_PORT`, `STUDIES_SMTP_TLS` (`starttls`, `tls` or `none`), `STUDIES_SMTP_USER` and `STUDIES_SMTP_PASSWORD_FILE`, from `STUDIES_MAIL_FROM`. With no host, invitations are made all the same, with `emailed: false`.
 
 ## Tests
 

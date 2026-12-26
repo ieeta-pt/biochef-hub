@@ -36,7 +36,6 @@ class Study(Base):
     draft: Mapped[bytes] = mapped_column(LargeBinary)
     proposer: Mapped[str] = mapped_column(String(600), index=True)
     goal: Mapped[str] = mapped_column(String(4000))
-    open_to_join: Mapped[bool] = mapped_column(Boolean, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     # From the latest version: when the study ends, and when it is deleted.
     ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -58,6 +57,29 @@ class JoinRequest(Base):
     document: Mapped[bytes] = mapped_column(LargeBinary)
     accepted: Mapped[bool] = mapped_column(Boolean, default=False)
     stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+class Invitation(Base):
+    """An invitation to join a study, sent by email. Only the hash of its secret is kept."""
+
+    __tablename__ = "invitations"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    study_id: Mapped[str] = mapped_column(
+        ForeignKey("studies.study_id", ondelete="CASCADE"), index=True
+    )
+    # Deleted once it is no longer needed; the invitation stays without it.
+    email: Mapped[str | None] = mapped_column(String(254), nullable=True)
+    role: Mapped[str] = mapped_column(String(32))
+    secret_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    sent_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    emailed: Mapped[bool] = mapped_column(Boolean, default=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The join request of who used it: the one they sent last, if they changed keys.
+    join_request: Mapped[str | None] = mapped_column(String(71), nullable=True)
+    declined_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    canceled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Version(Base):

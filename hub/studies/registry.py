@@ -6,13 +6,16 @@ nobody files keys in another person's name. Nodes check everything again, so a
 check missing here lets nothing run; it only lets the editor show something wrong.
 """
 
+import hashlib
 import json
+import re
+import secrets
 from datetime import datetime, timedelta
 from typing import Any
 
 import jwt
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from studies import db, documents
@@ -152,32 +155,219 @@ def create_draft(session: Session, raw: dict, caller: Caller, issuers: Issuers,
         return study_id
     session.add(db.Study(
         study_id=study_id, draft=_stored(raw), proposer=caller.person, goal=draft.goal,
-        open_to_join=True, created_at=now,
+        created_at=now,
         # A draft no version ever came from goes after the same period as an ended study.
         delete_after=now + timedelta(days=keep_days)))
     return study_id
 
 
 def read_draft(session: Session, study_id: str, caller: Caller) -> dict:
+    """For who is in the study or waits to be accepted. Who holds an invitation opens it."""
     study = _study(session, study_id)
-    if not study.open_to_join and _keys_of(session, study, caller) is None:
+    if _keys_of(session, study, caller) is None:
         raise RegistryError(404, "no such study")
-    return {"study_id": study_id, "open_to_join": study.open_to_join,
-            "draft": _loaded(study.draft)}
+    return {"study_id": study_id, "draft": _loaded(study.draft)}
 
 
-def set_joining(session: Session, study_id: str, caller: Caller, open_to_join: bool) -> None:
+# Invitations
+
+INVITATION_DAYS = 7
+MAX_OPEN_PER_STUDY = 50
+MAX_PER_PERSON_A_DAY = 100
+NOT_VALID = "this invitation is not valid"
+# Only the characters of a plain address: no comma, quote or space that a header would
+# read as a second recipient or a new line.
+EMAIL = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]{1,63}(\.[A-Za-z0-9-]{1,63})+")
+SECRET = re.compile(r"[A-Za-z0-9_-]{43}")
+ROLES = ("runs_jobs", "receives_results")
+
+
+def _secret_hash(secret: str) -> str:
+    return hashlib.sha256(secret.encode()).hexdigest()
+
+
+def _state(row: db.Invitation, now: datetime) -> str:
+    if row.canceled_at:
+        return "canceled"
+    if row.declined_at:
+        return "declined"
+    if row.used_at:
+        return "used"
+    if db.utc(row.expires_at) <= now:
+        return "expired"
+    return "sent" if row.emailed else "not_sent"
+
+
+def _open(now: datetime) -> tuple:
+    """Not used, declined or cancelled, and still in time."""
+    return (db.Invitation.used_at.is_(None), db.Invitation.declined_at.is_(None),
+            db.Invitation.canceled_at.is_(None), db.Invitation.expires_at > now)
+
+
+def _close(session: Session, row: db.Invitation, now: datetime, **values) -> bool:
+    """Use, decline or cancel an invitation, only while it is open: when two of these
+    happen at once, the second changes nothing."""
+    closed = session.execute(
+        update(db.Invitation).where(db.Invitation.id == row.id, *_open(now)).values(**values),
+        execution_options={"synchronize_session": False})
+    session.refresh(row)
+    return closed.rowcount == 1
+
+
+def _proposers(session: Session, study_id: str, caller: Caller) -> db.Study:
     study = _study(session, study_id)
     if study.proposer != caller.person:
-        raise RegistryError(403, "only the proposer opens or closes a study to join requests")
-    study.open_to_join = open_to_join
+        raise RegistryError(403, "only the proposer invites")
+    return study
 
 
-def file_join_request(session: Session, study_id: str, raw: dict, caller: Caller,
-                      issuers: Issuers, now: datetime) -> str:
+def _study_title(study: db.Study) -> str:
+    draft = _loaded(study.draft)
+    return draft.get("name") or draft["goal"]
+
+
+def invite(session: Session, study_id: str, body: dict, caller: Caller, editor: str,
+           now: datetime) -> dict:
+    """A new invitation, with its link. The link's secret is never kept: only its hash is."""
+    study = _proposers(session, study_id, caller)
+    email, role = body.get("email"), body.get("role")
+    if set(body) != {"email", "role"} or not isinstance(email, str) or role not in ROLES:
+        raise RegistryError(422, 'the body is {"email": "…", "role": "runs_jobs"} '
+                                 'or with "receives_results"')
+    if len(email) > 254 or not EMAIL.fullmatch(email):
+        raise RegistryError(422, "not an email address")
+    if _ended(study, now):
+        raise RegistryError(409, "the study has ended")
+    if not editor:
+        raise RegistryError(503, "the registry has no editor address for the invitation's "
+                                 "link: set STUDIES_EDITOR_URL")
+    not_used = session.scalar(select(func.count()).select_from(db.Invitation).where(
+        db.Invitation.study_id == study_id, *_open(now)))
+    if not_used >= MAX_OPEN_PER_STUDY:
+        raise RegistryError(429, f"the study has {MAX_OPEN_PER_STUDY} invitations not used "
+                                 "yet; cancel one, or wait for some to be used")
+    sent_today = session.scalar(select(func.count()).select_from(db.Invitation).join(
+        db.Study, db.Study.study_id == db.Invitation.study_id).where(
+        db.Study.proposer == caller.person, db.Invitation.sent_at > now - timedelta(days=1)))
+    if sent_today >= MAX_PER_PERSON_A_DAY:
+        raise RegistryError(429, f"at most {MAX_PER_PERSON_A_DAY} invitations in 24 hours")
+    secret = secrets.token_urlsafe(32)
+    row = db.Invitation(study_id=study_id, email=email.lower(), role=role,
+                        secret_hash=_secret_hash(secret), sent_at=now,
+                        expires_at=now + timedelta(days=INVITATION_DAYS), emailed=False)
+    session.add(row)
+    session.flush()
+    draft = _loaded(study.draft)
+    return {"invitation_id": row.id, "expires_at": _when(row.expires_at),
+            "link": f"{editor.rstrip('/')}/#/invite/{study_id}/{secret}",
+            "to": row.email, "role": role, "study": _study_title(study),
+            "inviter": _name_in(draft["proposer"]["binding_token"])}
+
+
+def mark_emailed(session: Session, invitation_id: int) -> None:
+    session.execute(update(db.Invitation).where(db.Invitation.id == invitation_id)
+                    .values(emailed=True))
+
+
+def invitations(session: Session, study_id: str, caller: Caller, now: datetime) -> list[dict]:
+    _proposers(session, study_id, caller)
+    rows = session.scalars(select(db.Invitation).where(db.Invitation.study_id == study_id)
+                           .order_by(db.Invitation.id)).all()
+    return [{"invitation_id": row.id, "email": row.email, "role": row.role,
+             "state": _state(row, now), "sent_at": _when(row.sent_at),
+             "expires_at": _when(row.expires_at), "used_at": _when(row.used_at),
+             "join_request": row.join_request} for row in rows]
+
+
+def cancel_invitation(session: Session, study_id: str, invitation_id: int, caller: Caller,
+                      now: datetime) -> None:
+    _proposers(session, study_id, caller)
+    row = session.get(db.Invitation, invitation_id)
+    if row is None or row.study_id != study_id:
+        raise RegistryError(404, "no such invitation")
+    if not _close(session, row, now, canceled_at=now, email=None) and row.used_at is not None:
+        raise RegistryError(409, "the invitation was used already; refuse the join request "
+                                 "instead")
+
+
+def _secret_of(body: dict) -> str:
+    if set(body) != {"secret"} or not isinstance(body["secret"], str):
+        raise RegistryError(422, 'the body is {"secret": "…"}')
+    return body["secret"]
+
+
+def _by_secret(session: Session, secret: str) -> db.Invitation | None:
+    if not SECRET.fullmatch(secret):
+        return None
+    return session.scalar(select(db.Invitation).where(
+        db.Invitation.secret_hash == _secret_hash(secret)))
+
+
+def _valid(session: Session, study: db.Study, secret: str, now: datetime) -> db.Invitation:
+    """The invitation the secret opens. Any other secret gets the same answer."""
+    row = _by_secret(session, secret)
+    if (row is None or row.study_id != study.study_id
+            or _state(row, now) not in ("sent", "not_sent")):
+        raise RegistryError(404, NOT_VALID)
+    if _ended(study, now):
+        raise RegistryError(409, "the study has ended")
+    return row
+
+
+def open_invitation(session: Session, study_id: str, body: dict, now: datetime) -> dict:
     study = _study(session, study_id)
-    if not study.open_to_join:
-        raise RegistryError(409, "the study is closed to join requests")
+    row = _valid(session, study, _secret_of(body), now)
+    draft = _loaded(study.draft)
+    return {"study_id": study_id, "draft": draft, "role": row.role,
+            "invited_by": _name_in(draft["proposer"]["binding_token"]),
+            "expires_at": _when(row.expires_at)}
+
+
+def decline_invitation(session: Session, study_id: str, body: dict, now: datetime) -> None:
+    study = _study(session, study_id)
+    row = _valid(session, study, _secret_of(body), now)
+    if not _close(session, row, now, declined_at=now, email=None):
+        raise RegistryError(404, NOT_VALID)
+
+
+def invitations_for(session: Session, caller: Caller, now: datetime) -> list[dict]:
+    """The invitations waiting for the caller's verified email, without what opens them."""
+    if caller.email is None:
+        return []
+    rows = session.execute(select(db.Invitation, db.Study).join(
+        db.Study, db.Study.study_id == db.Invitation.study_id).where(
+        db.Invitation.email == caller.email).order_by(db.Invitation.id)).all()
+    return [{"name": _study_title(study),
+             "invited_by": _name_in(_loaded(study.draft)["proposer"]["binding_token"]),
+             "expires_at": _when(row.expires_at)}
+            for row, study in rows
+            if _state(row, now) in ("sent", "not_sent") and not _ended(study, now)]
+
+
+def _of_request(session: Session, study_id: str, digest: str, **values) -> None:
+    """Change the invitation that a join request used."""
+    session.execute(update(db.Invitation).where(
+        db.Invitation.study_id == study_id, db.Invitation.join_request == digest)
+        .values(**values))
+
+
+# Joining
+
+
+def _join_body(body: dict) -> tuple[dict, str | None]:
+    if (not isinstance(body.get("join_request"), dict)
+            or not set(body) <= {"join_request", "secret"} or "join_request" not in body
+            or not isinstance(body.get("secret", ""), str)):
+        raise RegistryError(422, 'the body is {"join_request": {…}, "secret": "…"}')
+    return body["join_request"], body.get("secret")
+
+
+def file_join_request(session: Session, study_id: str, body: dict, caller: Caller,
+                      issuers: Issuers, now: datetime) -> str:
+    """With an invitation's secret, which it uses up in the same transaction. Without one,
+    only who has a join request in the study already, with the same role: new keys."""
+    raw, secret = _join_body(body)
+    study = _study(session, study_id)
     request = parse(documents.JoinRequest, raw)
     if request.study_id != study_id:
         raise RegistryError(422, "the join request is for another study")
@@ -189,10 +379,31 @@ def file_join_request(session: Session, study_id: str, raw: dict, caller: Caller
     digest = documents.digest(raw)
     held = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
-    if held is not None:
+    if secret is None:
+        if held is None:
+            raise RegistryError(404, NOT_VALID)
         if held.digest == digest:
             return digest
-        # New keys, or another role: the proposer looks again.
+        if held.role != request.role:
+            raise RegistryError(409, "another role needs an invitation")
+    else:
+        row = _by_secret(session, secret)
+        if (row is not None and row.join_request == digest
+                and held is not None and held.digest == digest):
+            # The same request again: the first answer may have been lost.
+            return digest
+        row = _valid(session, study, secret, now)
+        if row.role != request.role:
+            raise RegistryError(422, "the join request's role is not the invitation's")
+        if not _close(session, row, now, used_at=now, join_request=digest):
+            if row.join_request == digest:
+                # The same request, sent twice at once.
+                return digest
+            raise RegistryError(404, NOT_VALID)
+    if held is not None:
+        # New keys, or another role from a new invitation: the proposer looks again. The
+        # invitation stays with who used it, so its address is still beside their request.
+        _of_request(session, study_id, held.digest, join_request=digest)
         session.delete(held)
         session.flush()
     session.add(db.JoinRequest(digest=digest, study_id=study_id, person=caller.person,
@@ -225,6 +436,7 @@ def decide_join_request(session: Session, study_id: str, digest: str, caller: Ca
     row = session.get(db.JoinRequest, digest)
     if row is None or row.study_id != study_id:
         raise RegistryError(404, "no such join request")
+    _of_request(session, study_id, digest, email=None)
     if accept:
         row.accepted = True
     else:
@@ -481,7 +693,7 @@ def study_view(session: Session, study_id: str, caller: Caller) -> dict:
                                        if adder and adder[0] != "pending" else None),
                           "added_at": _when(row.stored_at), "asked_at": _when(row.asked_at),
                           "nodes": _per_node(nodes, _decisions(session, study_id, row.digest))})
-    return {"study_id": study_id, "role": place[0], "open_to_join": study.open_to_join,
+    return {"study_id": study_id, "role": place[0],
             "draft": _loaded(study.draft), "versions": versions, "workflows": workflows,
             "statement": _statement_view(session, study_id)}
 
@@ -677,7 +889,10 @@ def _ed25519(key, data: bytes) -> str:
 
 
 def expire(session: Session, now: datetime) -> int:
-    """Delete every study past its keep period, with all it holds."""
+    """Delete every study past its keep period, with all it holds, and the address of
+    every invitation past its time."""
+    session.execute(update(db.Invitation).where(
+        db.Invitation.expires_at <= now, db.Invitation.email.is_not(None)).values(email=None))
     gone = session.scalars(select(db.Study.study_id).where(db.Study.delete_after <= now)).all()
     if gone:
         session.execute(delete(db.Study).where(db.Study.study_id.in_(gone)))
