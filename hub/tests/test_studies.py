@@ -685,7 +685,7 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual([entry["member"] for entry in pending["acceptances"]], ["m-01", "m-02"])
         self.assertEqual(len(self.internal.get(INTERNAL + "/nodes/silo-b/pending").json()["acceptances"]), 2)
         self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-c/pending").json(),
-                         {"pending_approvals": [], "acceptances": []})
+                         {"pending_approvals": [], "acceptances": [], "ends": []})
         node = f"{INTERNAL}/nodes/silo-a/studies/{study_id}/versions/1"
         self.assertEqual(self.internal.get(node).json(), v1)
         self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-c/studies/{study_id}/versions/1").status_code, 404)
@@ -1513,6 +1513,274 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual((workflow["added_by"], workflow["about"]), ("m-01", None))
         self.assertEqual(datetime.fromisoformat(workflow["asked_at"]), added)
         self.assertEqual(workflow["added_at"], workflow["asked_at"])
+
+    # Ending a study before its date, and leaving it
+
+    def end(self, study_id, ends_at, version=1, person=None, **changes):
+        stamp = ends_at.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+        return (person or self.ana).sign({"schema": documents.STUDY_END_SCHEMA,
+                                          "study_id": study_id, "version": version,
+                                          "ends_at": stamp, "at": stamp, **changes})
+
+    def send_end(self, study_id, document, status, person=None):
+        return self.call(person or self.ana, "POST", f"/studies/{study_id}/end", document, status)
+
+    def ends_at(self, person, study_id):
+        listed = {s["study_id"]: s for s in self.listed(person)}
+        return datetime.fromisoformat(listed[study_id]["ends_at"])
+
+    def test_ending_now_in_a_week_and_then_in_three_days(self):
+        study_id, _, _ = self.study()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        week, three_days = self.end(study_id, now + timedelta(days=7)), self.end(
+            study_id, now + timedelta(days=3))
+        self.invite(study_id)
+        self.send_end(study_id, week, 204)
+        self.assertEqual(self.ends_at(self.bruno, study_id), now + timedelta(days=7))
+        self.assertEqual(self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+                         .json()["end"], week)
+        # A later end still lets the invitations be used until then.
+        self.assertEqual([i["state"] for i in self.call(
+            self.ana, "GET", f"/studies/{study_id}/invitations", status=200).json()
+            if i["used_at"] is None], ["not_sent"])
+        self.send_end(study_id, three_days, 204)
+        self.assertEqual(self.ends_at(self.ana, study_id), now + timedelta(days=3))
+        self.assertIn("ends earlier already", self.send_end(study_id, week, 409).text)
+        with self.database.session() as session:
+            study = session.get(db.Study, study_id)
+            self.assertEqual(db.utc(study.delete_after), now + timedelta(days=3 + 30))
+
+        self.send_end(study_id, self.end(study_id, now), 204)
+        invitations = self.call(self.ana, "GET", f"/studies/{study_id}/invitations",
+                                status=200).json()
+        self.assertEqual([(i["state"], i["email"]) for i in invitations if i["used_at"] is None],
+                         [("canceled", None)])
+
+    def test_each_check_on_an_end(self):
+        study_id, v1, digest = self.study()
+        now = datetime.now(timezone.utc)
+        good = self.end(study_id, now + timedelta(days=1))
+        other = self.create_from(self.draft(goal="Another study"))
+        for person, document, status, message in (
+            (self.bruno, good, 403, "only the proposer ends the study"),
+            (self.mallory, good, 403, "only the proposer ends the study"),
+            (self.ana, {**good, "extra": 1}, 422, "Extra inputs"),
+            (self.ana, self.end(study_id, now + timedelta(days=1), version=0), 422, "version"),
+            (self.ana, self.end(other, now + timedelta(days=1)), 422, "another study"),
+            (self.ana, self.end(study_id, now + timedelta(days=1), person=self.bruno), 422,
+             "not signed with the proposer's"),
+            (self.ana, self.end(study_id, datetime(2030, 1, 2, tzinfo=timezone.utc)), 422,
+             "a later end is a new version of the study"),
+            (self.ana, self.end(study_id, now - timedelta(minutes=10)), 422,
+             "more than five minutes"),
+        ):
+            with self.subTest(message):
+                self.assertIn(message, self.send_end(study_id, document, status, person).text)
+        empty = self.create_from(self.draft(goal="Count more reads"))
+        self.assertIn("has no version yet",
+                      self.send_end(empty, self.end(empty, now + timedelta(days=1)), 409).text)
+        self.send_end(study_id, good, 204)
+        self.send_end(study_id, good, 204)
+        # Four minutes late is still now: the clocks of two machines may differ.
+        late = self.end(study_id, now - timedelta(minutes=4))
+        self.send_end(study_id, late, 204)
+        self.send_end(study_id, late, 204)
+        self.assertIn("the study has ended",
+                      self.send_end(study_id, self.end(study_id, now - timedelta(minutes=1)),
+                                    409).text)
+        v2 = self.version(study_id, 2, digest)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", v2, 201)
+        for version in (1, 3):
+            with self.subTest(version=version):
+                self.assertIn("the latest version is 2", self.send_end(
+                    study_id, self.end(study_id, now + timedelta(days=1), version=version),
+                    409).text)
+        self.assertIsNone(self.call(self.ana, "GET", f"/studies/{study_id}", status=200)
+                          .json()["end"])
+
+    def create_from(self, draft):
+        return self.call(self.ana, "POST", "/studies", draft, 201).json()["study_id"]
+
+    def test_after_the_end_only_a_new_version_takes_anything(self):
+        study_id, _, digest = self.study()
+        workflow = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        self.send_end(study_id, self.end(study_id, datetime.now(timezone.utc)), 204)
+        path = f"/studies/{study_id}"
+        for person, method, route, body in (
+            (self.bruno, "POST", "/workflows", {"study_version": 1, "workflow": {
+                **self.WORKFLOW, "edges": []}}),
+            (self.bruno, "POST", f"/workflows/{workflow}/ask", None),
+            (self.bruno, "POST", "/versions/1/acceptances",
+             self.acceptance(self.bruno, "m-02", study_id, 1, digest)),
+            (self.ana, "POST", "/invitations", {"email": "dora@example.org", "role": "runs_jobs"}),
+        ):
+            with self.subTest(route):
+                self.assertIn("the study has ended",
+                              self.call(person, method, path + route, body, 409).text)
+        v2 = self.version(study_id, 2, digest, ends_at="2031-01-01T00:00:00Z")
+        self.call(self.ana, "POST", f"{path}/versions", v2, 201)
+        self.assertIsNone(self.call(self.bruno, "GET", path, status=200).json()["end"])
+        self.call(self.bruno, "POST", f"{path}/workflows/{workflow}/ask", status=204)
+        self.call(self.ana, "POST", f"{path}/invitations",
+                  {"email": "dora@example.org", "role": "runs_jobs"}, 201)
+        self.call(self.bruno, "POST", f"{path}/versions/2/acceptances",
+                  self.acceptance(self.bruno, "m-02", study_id, 2, documents.version_digest(v2)),
+                  204)
+
+    def ends(self, node):
+        return self.internal.get(f"{INTERNAL}/nodes/{node}/pending").json()["ends"]
+
+    def test_an_end_goes_to_every_node_a_version_names_until_the_last_date(self):
+        study_id, v1, digest = self.study()
+        only_a = [n for n in v1["nodes"] if n["node"] == "silo-a"]
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", self.version(
+            study_id, 2, digest, nodes=only_a, ends_at="2029-01-01T00:00:00Z"), 201)
+        # silo-c is only in another study, which goes on.
+        other = self.create_from(self.draft(goal="Another study"))
+        self.call(self.ana, "POST", f"/studies/{other}/versions", self.version(
+            other, members=[{"member": "m-01", **self.joined[self.ana]}],
+            nodes=[{**v1["nodes"][0], "node": "silo-c"}]), 201)
+        end = self.end(study_id, datetime.now(timezone.utc) + timedelta(days=1), version=2)
+        self.send_end(study_id, end, 204)
+        # silo-b left in version 2, and still holds version 1 approved: it has to stop too.
+        self.assertEqual((self.ends("silo-a"), self.ends("silo-b"), self.ends("silo-c")),
+                         ([end], [end], []))
+        # Taken again on every poll, as the node takes it well.
+        self.assertEqual(self.ends("silo-a"), [end])
+        # Version 1 lasts a year longer than version 2, so silo-b needs the end until then.
+        with self.database.session() as session:
+            for moment, ends in ((datetime(2029, 12, 31, 23, 59, tzinfo=timezone.utc), [end]),
+                                 (datetime(2030, 1, 1, 0, 0, 1, tzinfo=timezone.utc), [])):
+                with self.subTest(moment):
+                    self.assertEqual(registry.pending_for(session, "silo-b", moment)["ends"], ends)
+
+    def test_two_ends_at_once_keep_the_earlier(self):
+        if not os.environ.get("STUDIES_TEST_DATABASE_URL"):
+            self.skipTest("SQLite has no rows to lock: this needs Postgres")
+        study_id, _, _ = self.study()
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        ends = [self.end(study_id, now + timedelta(days=days)) for days in (7, 3)]
+        clients = [TestClient(members_app(self.settings, self.database)) for _ in range(2)]
+        answers = [None, None]
+        both = threading.Barrier(2, timeout=5)
+        valid = documents.es256_valid
+
+        def checked(*args):
+            both.wait()
+            return valid(*args)
+
+        def send(index):
+            answers[index] = clients[index].post(API + f"/studies/{study_id}/end",
+                                                 json=ends[index], headers=self.ana.headers)
+        threads = [threading.Thread(target=send, args=(i,)) for i in range(2)]
+        with mock.patch("studies.documents.es256_valid", side_effect=checked):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertTrue(all(a.status_code in (204, 409) for a in answers),
+                        [a.text for a in answers])
+        self.assertEqual(self.ends_at(self.ana, study_id), now + timedelta(days=3))
+        self.assertEqual(self.call(self.ana, "GET", f"/studies/{study_id}", status=200)
+                         .json()["end"], ends[1])
+
+    def test_the_study_end_vector_checks_with_the_proposers_key_only(self):
+        end = {"schema": "biochef.study-end.v1",
+               "study_id": "sha256:cf60705b38cc6ff3b2be5edc530111985d72658472573986a8c8eba6fefa4e61",
+               "version": 1, "ends_at": "2027-01-15T18:00:00Z", "at": "2027-01-15T18:00:00Z",
+               "signature": {"alg": "ES256", "sig": "Ak0Hj76Aab2aWmTuAOp7WayD5sNKaApkCUl2OKlM9Esr2zp"
+                                                    "c--gbMS2QYwsaQPVldYNqYNrCmCXdluve2emIbQ"}}
+        proposer = {"crv": "P-256", "kty": "EC", "x": "TDYkbDdmrN8dVGq-05tmyy1CFLOea4m90BTOCvQXY4U",
+                    "y": "8hTUUHdFFadsn3zjZnVv4MhH16nRo6f8GOisdK4ZzO0"}
+        member = {"crv": "P-256", "kty": "EC", "x": "iUzxk6_veg35znRAG_lTLd9GmlHMrN1ps_B2wC19XXc",
+                  "y": "NpFEO-o1-zz1jc_fNGdcCuGSEKWjiELpwXV1Jtn2V5o"}
+        registry.parse(documents.StudyEnd, end)
+        self.assertTrue(documents.es256_valid(proposer, end))
+        self.assertFalse(documents.es256_valid(member, end))
+        self.assertFalse(documents.es256_valid(proposer, {**end, "version": 2}))
+
+    def test_a_member_leaves_and_the_proposer_sees_when(self):
+        study_id, _, digest = self.study()
+        path = f"/studies/{study_id}"
+        workflow = self.add(self.bruno, study_id).json()["digest"]
+        node = f"{INTERNAL}/nodes/silo-a/studies/{study_id}/versions/1/joining"
+        joining = self.internal.get(node).json()
+        self.assertIn("leave the study instead",
+                      self.call(self.bruno, "DELETE", f"{path}/join-requests/mine", status=409).text)
+        self.assertIn("whoever created the study ends it",
+                      self.call(self.ana, "POST", f"{path}/leave", status=409).text)
+        self.call(self.mallory, "POST", f"{path}/leave", status=404)
+        self.join(self.mallory, study_id, accept=False)
+        self.call(self.mallory, "POST", f"{path}/leave", status=404)
+        self.call(self.bruno, "POST", f"{path}/leave", status=204)
+
+        requests_ = {r["join_request"]["ls_aai_id"]: r for r in self.call(
+            self.ana, "GET", f"{path}/join-requests", status=200).json()}
+        self.assertIsNotNone(requests_["bruno"]["left_at"])
+        self.assertIsNone(requests_["carla"]["left_at"])
+        self.assertNotIn(study_id, [s["study_id"] for s in self.listed(self.bruno)])
+        self.assertIsNone(self.call(self.ana, "GET", path, status=200).json()
+                          ["workflows"][0]["added_by"])
+        for method, route, body in (
+            ("GET", "", None), ("GET", "/draft", None), ("GET", "/join-requests", None),
+            ("DELETE", "/join-requests/mine", None), ("POST", "/leave", None),
+            ("POST", "/versions/1/acceptances",
+             self.acceptance(self.bruno, "m-02", study_id, 1, digest)),
+            ("POST", "/workflows", {"study_version": 1, "workflow": self.WORKFLOW}),
+            ("POST", f"/workflows/{workflow}/ask", None),
+            ("POST", f"/workflows/{workflow}/withdraw", None),
+        ):
+            with self.subTest(route or "/", method=method):
+                self.call(self.bruno, method, path + route, body, 404)
+        # The proposer's own routes answer him as anyone else not in the study.
+        dora = Person(self.issuer, "dora")
+        for method, route, body in (
+            ("GET", "/invitations", None),
+            ("POST", "/invitations", {"email": "dora@example.org", "role": "runs_jobs"}),
+            ("POST", "/versions", self.version(study_id, 2, digest)),
+            ("POST", "/end", self.end(study_id, datetime.now(timezone.utc))),
+        ):
+            with self.subTest(route, method=method):
+                self.assertEqual(self.call(self.bruno, method, path + route, body).status_code,
+                                 self.call(dora, method, path + route, body).status_code)
+        for decision in ("accept", "refuse"):
+            self.call(self.ana, "POST",
+                      f"{path}/join-requests/{requests_['bruno']['digest']}/{decision}",
+                      status=404)
+        self.assertEqual(self.internal.get(node).json(), joining)
+        self.assertIn("m-02 has no accepted join request", self.call(
+            self.ana, "POST", f"{path}/versions", self.version(study_id, 2, digest), 422).text)
+        self.call(self.ana, "POST", f"{path}/versions", self.version(study_id, 2, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]},
+            {"member": "m-02", "result_key": self.carla.result_key}]), 201)
+
+    def test_who_left_comes_back_with_a_new_invitation_only(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}/join-requests"
+        request = self.join_request(self.bruno, study_id)
+        secret = self.invite(study_id, email="bruno@example.org")
+        digest = self.call(self.bruno, "POST", path, {"join_request": request, "secret": secret},
+                           201).json()["digest"]
+        self.call(self.ana, "POST", f"{path}/{digest}/accept", status=204)
+        self.call(self.bruno, "POST", f"/studies/{study_id}/leave", status=204)
+        for body in ({"join_request": request, "secret": secret}, {"join_request": request}):
+            with self.subTest(secret="secret" in body):
+                self.assertIn("not valid", self.call(self.bruno, "POST", path, body, 404).text)
+
+        # With the same keys, and with others.
+        for person in (self.bruno, Person(self.issuer, "bruno")):
+            with self.subTest(same_keys=person is self.bruno):
+                again = self.join_request(person, study_id, at="2026-12-19T10:00:00Z")
+                digest = self.call(person, "POST", path, {
+                    "join_request": again, "secret": self.invite(study_id)}, 201).json()["digest"]
+                self.call(self.ana, "POST", f"{path}/{digest}/accept", status=204)
+                self.call(person, "GET", f"/studies/{study_id}", status=200)
+                self.assertIsNone(self.call(person, "GET", path, status=200).json()[0]["left_at"])
+                self.call(person, "POST", f"/studies/{study_id}/leave", status=204)
+        # Each invitation stays with the request it was used for.
+        used = [i["join_request"] for i in self.call(
+            self.ana, "GET", f"/studies/{study_id}/invitations", status=200).json()]
+        self.assertEqual(len(set(used)), 3)
 
 
 class SiteListReaderTest(unittest.TestCase):

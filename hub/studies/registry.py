@@ -86,7 +86,7 @@ def _place(session: Session, study: db.Study, person: str) -> tuple[str, dict] |
         return "proposer", _loaded(study.draft)["proposer"]
     request = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study.study_id, db.JoinRequest.person == person))
-    if request is None:
+    if request is None or request.left_at is not None:
         return None
     return ("member" if request.accepted else "pending"), _loaded(request.document)
 
@@ -380,7 +380,8 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     held = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
     if secret is None:
-        if held is None:
+        # Who left comes back with a new invitation only, with the same keys or others.
+        if held is None or held.left_at is not None:
             raise RegistryError(404, NOT_VALID)
         if held.digest == digest:
             return digest
@@ -389,7 +390,7 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     else:
         row = _by_secret(session, secret)
         if (row is not None and row.join_request == digest
-                and held is not None and held.digest == digest):
+                and held is not None and held.digest == digest and held.left_at is None):
             # The same request again: the first answer may have been lost.
             return digest
         row = _valid(session, study, secret, now)
@@ -403,7 +404,9 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     if held is not None:
         # New keys, or another role from a new invitation: the proposer looks again. The
         # invitation stays with who used it, so its address is still beside their request.
-        _of_request(session, study_id, held.digest, join_request=digest)
+        # One used before they left stays with the request it was used for.
+        if held.left_at is None:
+            _of_request(session, study_id, held.digest, join_request=digest)
         session.delete(held)
         session.flush()
     session.add(db.JoinRequest(digest=digest, study_id=study_id, person=caller.person,
@@ -414,14 +417,15 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
 
 def _join_request_view(row: db.JoinRequest) -> dict:
     return {"digest": row.digest, "role": row.role, "accepted": row.accepted,
-            "join_request": _loaded(row.document)}
+            "left_at": _when(row.left_at), "join_request": _loaded(row.document)}
 
 
 def join_requests(session: Session, study_id: str, caller: Caller) -> list[dict]:
     study = _study(session, study_id)
     query = select(db.JoinRequest).where(db.JoinRequest.study_id == study_id)
     if study.proposer != caller.person:
-        query = query.where(db.JoinRequest.person == caller.person)
+        query = query.where(db.JoinRequest.person == caller.person,
+                            db.JoinRequest.left_at.is_(None))
     rows = session.scalars(query.order_by(db.JoinRequest.stored_at)).all()
     if not rows and study.proposer != caller.person:
         raise RegistryError(404, "no such study")
@@ -434,7 +438,7 @@ def decide_join_request(session: Session, study_id: str, digest: str, caller: Ca
     if study.proposer != caller.person:
         raise RegistryError(403, "only the proposer accepts or refuses join requests")
     row = session.get(db.JoinRequest, digest)
-    if row is None or row.study_id != study_id:
+    if row is None or row.study_id != study_id or row.left_at is not None:
         raise RegistryError(404, "no such join request")
     _of_request(session, study_id, digest, email=None)
     if accept:
@@ -448,9 +452,25 @@ def withdraw_join_request(session: Session, study_id: str, caller: Caller) -> No
     _study(session, study_id)
     row = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
-    if row is None:
+    if row is None or row.left_at is not None:
         raise RegistryError(404, "no such join request")
+    if row.accepted:
+        # A member who goes is kept as having left, beside the versions that name them.
+        raise RegistryError(409, "leave the study instead")
     session.delete(row)
+
+
+def leave(session: Session, study_id: str, caller: Caller, now: datetime) -> None:
+    """A confirmed member leaves. Their request stays, with when they left: nodes still
+    check the signed versions that name them against it."""
+    study = _study(session, study_id)
+    if study.proposer == caller.person:
+        raise RegistryError(409, "whoever created the study ends it")
+    row = session.scalar(select(db.JoinRequest).where(
+        db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
+    if row is None or not row.accepted or row.left_at is not None:
+        raise RegistryError(404, "no such study")
+    row.left_at = now
 
 
 # Versions, acceptances and workflows
@@ -482,7 +502,8 @@ def store_version(session: Session, study_id: str, raw: dict, caller: Caller, no
         raise RegistryError(422, "the version is not signed with the proposer's signing key")
 
     accepted = session.scalars(select(db.JoinRequest).where(
-        db.JoinRequest.study_id == study_id, db.JoinRequest.accepted)).all()
+        db.JoinRequest.study_id == study_id, db.JoinRequest.accepted,
+        db.JoinRequest.left_at.is_(None))).all()
     joined = [(row.role, _loaded(row.document)) for row in accepted]
     used = set()
     for entry in raw["members"]:
@@ -624,6 +645,59 @@ def withdraw_workflow(session: Session, study_id: str, digest: str, caller: Call
     row.withdrawn = True
 
 
+# Ending a study before its date
+
+END_LATE_BY = timedelta(minutes=5)
+
+
+def end_study(session: Session, study_id: str, raw: dict, caller: Caller, now: datetime,
+              keep_days: int) -> None:
+    """The proposer's signed end, checked in the order docs/studies-registry.md gives."""
+    study = _study(session, study_id)
+    if study.proposer != caller.person:
+        raise RegistryError(403, "only the proposer ends the study")
+    end = parse(documents.StudyEnd, raw)
+    if end.study_id != study_id:
+        raise RegistryError(422, "the end is of another study")
+    if not documents.es256_valid(_loaded(study.draft)["proposer"]["signing_key"], raw):
+        raise RegistryError(422, "the end is not signed with the proposer's signing key")
+    # Two ends at once: the second waits here for the first, and then sees it.
+    study = session.scalar(select(db.Study).where(db.Study.study_id == study_id)
+                           .with_for_update().execution_options(populate_existing=True))
+    latest = _latest(session, study_id)
+    if latest is None:
+        raise RegistryError(409, "the study has no version yet")
+    held = session.get(db.StudyEnd, (study_id, end.version))
+    if held is not None and held.document == _stored(raw):
+        return
+    if end.version != latest.version:
+        raise RegistryError(409, f"the latest version is {latest.version}")
+    if _ended(study, now):
+        raise RegistryError(409, "the study has ended")
+    ends_at = _time(end.ends_at)
+    version_ends_at = _time(_loaded(latest.document)["ends_at"])
+    if ends_at > version_ends_at:
+        raise RegistryError(422, "a later end is a new version of the study")
+    if ends_at < now - END_LATE_BY:
+        raise RegistryError(422, "the end is more than five minutes in the past")
+    if held is not None and db.utc(held.ends_at) <= ends_at:
+        raise RegistryError(409, "the study ends earlier already")
+    # A node left out of a shorter version may hold an earlier one, with a later date.
+    last = max(_time(_loaded(document)["ends_at"]) for document in session.scalars(
+        select(db.Version.document).where(db.Version.study_id == study_id)))
+    if held is None:
+        held = db.StudyEnd(study_id=study_id, version=end.version)
+        session.add(held)
+    held.document, held.ends_at, held.stored_at = _stored(raw), ends_at, now
+    held.needed_until = last
+    study.ends_at = ends_at
+    study.delete_after = ends_at + timedelta(days=keep_days)
+    if ends_at <= now:
+        session.execute(update(db.Invitation).where(
+            db.Invitation.study_id == study_id, *_open(now)).values(canceled_at=now, email=None),
+            execution_options={"synchronize_session": False})
+
+
 # Reading
 
 
@@ -693,8 +767,11 @@ def study_view(session: Session, study_id: str, caller: Caller) -> dict:
                                        if adder and adder[0] != "pending" else None),
                           "added_at": _when(row.stored_at), "asked_at": _when(row.asked_at),
                           "nodes": _per_node(nodes, _decisions(session, study_id, row.digest))})
+    latest = _latest(session, study_id)
+    end = latest and session.get(db.StudyEnd, (study_id, latest.version))
     return {"study_id": study_id, "role": place[0],
             "draft": _loaded(study.draft), "versions": versions, "workflows": workflows,
+            "end": _loaded(end.document) if end else None,
             "statement": _statement_view(session, study_id)}
 
 
@@ -702,7 +779,7 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
     rows = session.scalars(select(db.Study).where(db.Study.proposer == caller.person)).all()
     joined = session.execute(select(db.Study, db.JoinRequest.accepted).join(
         db.JoinRequest, db.JoinRequest.study_id == db.Study.study_id)
-        .where(db.JoinRequest.person == caller.person)).all()
+        .where(db.JoinRequest.person == caller.person, db.JoinRequest.left_at.is_(None))).all()
     out = [(row, "proposer") for row in rows]
     out += [(row, "member" if accepted else "pending") for row, accepted in joined]
     listed = []
@@ -775,7 +852,16 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
         if (row.study_id, row.version) in live:
             acceptances.append({"study_id": row.study_id, "version": row.version,
                                 "member": row.member})
-    return {"pending_approvals": pending, "acceptances": acceptances}
+    # To every node a version up to the end's names: one left out of a later version still
+    # holds the earlier one approved.
+    ends = session.scalars(select(db.StudyEnd).where(
+        db.StudyEnd.needed_until > now,
+        select(db.VersionNode).where(db.VersionNode.study_id == db.StudyEnd.study_id,
+                                     db.VersionNode.version <= db.StudyEnd.version,
+                                     db.VersionNode.node == node).exists())
+        .order_by(db.StudyEnd.stored_at)).all()
+    return {"pending_approvals": pending, "acceptances": acceptances,
+            "ends": [_loaded(row.document) for row in ends]}
 
 
 def _named(session: Session, study_id: str, version: int, node: str) -> db.Version:

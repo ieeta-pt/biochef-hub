@@ -57,6 +57,9 @@ class JoinRequest(Base):
     document: Mapped[bytes] = mapped_column(LargeBinary)
     accepted: Mapped[bool] = mapped_column(Boolean, default=False)
     stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # A member who left. The request stays: the versions that name them are signed, and a
+    # node that has not checked one yet needs it.
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Invitation(Base):
@@ -107,6 +110,26 @@ class VersionNode(Base):
             ["study_id", "version"], ["versions.study_id", "versions.version"], ondelete="CASCADE"
         ),
     )
+
+
+class StudyEnd(Base):
+    """The proposer's signed end of a study, for one version and those before it."""
+
+    __tablename__ = "study_ends"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["study_id", "version"], ["versions.study_id", "versions.version"], ondelete="CASCADE"
+        ),
+    )
+
+    study_id: Mapped[str] = mapped_column(String(71), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    document: Mapped[bytes] = mapped_column(LargeBinary)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The latest date of that version and those before it. After it every node has stopped by
+    # itself, and none is sent this.
+    needed_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class Acceptance(Base):

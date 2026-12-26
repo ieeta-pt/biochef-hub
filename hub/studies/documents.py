@@ -39,6 +39,7 @@ JOIN_REQUEST_SCHEMA = "biochef.join-request.v1"
 STATEMENT_SCHEMA = "biochef.study-statement.v1"
 DECISION_SCHEMA = "biochef.node-decision.v1"
 MEMBER_KEYS_SCHEMA = "biochef.member-keys.v1"
+STUDY_END_SCHEMA = "biochef.study-end.v1"
 
 # biochef-coordinator's limits, so that nothing unbounded is stored.
 MAX_ID_CHARS = 64
@@ -173,6 +174,19 @@ class JoinRequest(Keys):
     schema_: Literal[JOIN_REQUEST_SCHEMA] = Field(alias="schema")
     study_id: Digest
     role: Literal["runs_jobs", "receives_results"]
+    at: Timestamp
+    signature: Signature
+
+
+class StudyEnd(Signed):
+    """The proposer ends the study before the date of its version, signed with the draft's key,
+    so that each node can tell the proposer ended it and not the coordinator."""
+
+    schema_: Literal[STUDY_END_SCHEMA] = Field(alias="schema")
+    study_id: Digest
+    version: int = Field(ge=1, description="The newest version. The end holds for it and "
+                                           "for the versions before it.")
+    ends_at: Timestamp
     at: Timestamp
     signature: Signature
 
