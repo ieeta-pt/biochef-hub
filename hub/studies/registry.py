@@ -26,10 +26,24 @@ class RegistryError(Exception):
         self.detail = detail
 
 
+def _too_deep(value: Any) -> bool:
+    """Whether JSON has more than MAX_LEVELS levels. A few hundred can be kept but not sent
+    back, and then nobody opens the study again."""
+    level = [value]
+    for _ in range(documents.MAX_LEVELS):
+        level = [inner for outer in level if isinstance(outer, (dict, list))
+                 for inner in (outer.values() if isinstance(outer, dict) else outer)]
+        if not level:
+            return False
+    return True
+
+
 def parse(model: type[BaseModel], raw: Any) -> BaseModel:
     """The document checked against its model. The raw document stays what is kept."""
     if not isinstance(raw, dict):
         raise RegistryError(422, "not a JSON object")
+    if _too_deep(raw):
+        raise RegistryError(422, f"the document has more than {documents.MAX_LEVELS} levels")
     try:
         return model.model_validate(raw)
     except ValidationError as failure:
@@ -351,6 +365,8 @@ def add_workflow(session: Session, study_id: str, raw: dict, caller: Caller,
     if held is not None:
         if held.study_version != body.study_version:
             raise RegistryError(409, f"the workflow was added to version {held.study_version}")
+        if held.withdrawn:
+            raise RegistryError(409, "the workflow was withdrawn")
         # Sent again, it keeps its name and drawing, and a request once made stays made.
         if body.ask and held.asked_at is None:
             held.asked_at = now
@@ -481,8 +497,9 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
     for study, role in sorted(out, key=lambda pair: db.utc(pair[0].created_at)):
         latest = _latest(session, study.study_id)
         draft = _loaded(study.draft)
-        # The latest version's name and dates, or the draft's while it has none.
-        current = _loaded(latest.document) if latest else {}
+        # The latest version's name, start and nodes for its members, or the draft's while
+        # there is none. Someone still waiting to be accepted sees the draft's.
+        current = _loaded(latest.document) if latest and role != "pending" else {}
         listed.append({"study_id": study.study_id, "goal": study.goal, "role": role,
                        "name": current.get("name") or draft.get("name"),
                        "starts_at": current.get("starts_at") or draft.get("starts_at"),

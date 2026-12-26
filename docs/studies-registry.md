@@ -25,7 +25,7 @@ Every call carries the member's ID token from the editor's login, checked as the
 
 | Route | Who |
 |---|---|
-| `GET /studies` | The studies the member proposed, joined or asked to join, each with its `name`, `starts_at` and `nodes` (from the latest version, or the draft before there is one) and `proposer_name` (the `name` in the proposer's binding token, or `null`) |
+| `GET /studies` | The studies the member proposed, joined or asked to join, each with its `name`, `starts_at` and `nodes` (from the latest version, or from the draft before there is one and for someone still waiting to be accepted) and `proposer_name` (the `name` in the proposer's binding token, or `null`) |
 | `POST /studies` | Anyone: stores a signed draft and answers the study ID |
 | `GET /studies/{id}/draft` | Anyone logged in while the study is open to join requests, then its members |
 | `POST /studies/{id}/joining` | The proposer: `{"open": false}` closes the study to join requests, `true` opens it |
@@ -46,7 +46,7 @@ A study someone is not in answers 404, as one that doesn't exist does.
 
 `about` is how the editor shows a workflow: `{"name": "…", "canvas": {…}}`, with the name as a study's (below) and the canvas a JSON object of at most 256 KiB in its RFC 8785 form, kept without being read. It is neither signed nor part of the workflow's digest, so the editor uses the canvas only if it gives the same digest as the workflow.
 
-`ask` is `true` unless the body says otherwise, and then the workflow goes to its nodes as it always did. With `false` the workflow stays in the study for its members to see, and no node gets it until a member asks with `/ask`. The same workflow sent again to the same version answers its digest and keeps its first `about`; sent without `ask`, or with `true`, it is asked if it was not yet. `false` never takes a request back.
+`ask` is `true` unless the body says otherwise, and then the workflow goes to its nodes as it always did. With `false` the workflow stays in the study for its members to see, and no node gets it until a member asks with `/ask`. The same workflow sent again to the same version answers its digest and keeps its first `about`; sent without `ask`, or with `true`, it is asked if it was not yet. `false` never takes a request back. A withdrawn workflow is not taken again: 409.
 
 ## The coordinator's API
 
@@ -71,7 +71,7 @@ Versions, acceptances, workflows and decisions have the shapes of `models.py` in
 **Draft** (`biochef.study-draft.v1`), signed by the proposer. The study ID is the SHA-256 of its RFC 8785 form, signature included.
 
 ```json
-{"schema": "biochef.study-draft.v1", "name": "Allele frequency", "goal": "…",
+{"schema": "biochef.study-draft.v1", "name": "Rare variants", "goal": "…",
  "starts_at": "2027-01-04T09:00:00Z", "nodes": [{"node": "silo-a", "datasets": ["…"]}],
  "proposer": {"ls_aai_id": "…", "signing_key": {"crv": "P-256", "kty": "EC", "x": "…", "y": "…"},
               "result_key": "age1…", "binding_token": "…"},
@@ -99,6 +99,7 @@ A draft and a version may each have a `name` and a `starts_at`, and both are sig
 
 Nodes check everything again. These checks keep wrong documents out of what the editor shows.
 
+- **Every document:** at most 64 levels of nested JSON. One with a few hundred could be kept but not sent back, and nobody could open the study again.
 - **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling. A name, if any, is one plain line.
 - **Join requests:** for this study, while it is open; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.

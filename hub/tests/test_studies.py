@@ -840,6 +840,14 @@ class StudiesTest(unittest.TestCase):
         self.assertIn("not signed", self.call(self.ana, "POST", f"/studies/{study_id}/versions",
                                               {**v2, "starts_at": "2027-01-01T00:00:00Z"}, 422).text)
 
+    def test_someone_still_waiting_sees_the_draft(self):
+        study_id, _, digest = self.study()
+        self.join(self.mallory, study_id, accept=False)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions",
+                  self.version(study_id, 2, digest, name="Rare variants"), 201)
+        self.assertEqual(self.listed(self.bruno)[0]["name"], "Rare variants")
+        self.assertIsNone(self.listed(self.mallory)[0]["name"])
+
     # A workflow's name and drawing
 
     def test_about_is_kept_as_sent_and_is_not_in_the_digest(self):
@@ -875,6 +883,24 @@ class StudiesTest(unittest.TestCase):
         just_under = {"name": "Big", "canvas": {"blob": "x" * (documents.MAX_CANVAS_BYTES - 11)}}
         self.assertEqual(len(documents.canonical(just_under["canvas"])), documents.MAX_CANVAS_BYTES)
         self.add(self.bruno, study_id, about=just_under)
+
+    def test_a_document_nested_too_deep_is_refused(self):
+        """Kept, it could not be sent back, and nobody would open the study again."""
+        def nested(levels):
+            value = "x"
+            for _ in range(levels):
+                value = {"a": value}
+            return value
+        study_id, _, _ = self.study()
+        tool = self.WORKFLOW["nodes"][1]
+        deep = {"nodes": [{**tool, "data": {**tool["data"], "paramValues": nested(300)}}], "edges": []}
+        self.assertIn("levels", self.add(self.bruno, study_id, 422, workflow=deep).text)
+        self.assertIn("levels", self.add(self.bruno, study_id, 422,
+                                         about={"name": "Deep", "canvas": nested(300)}).text)
+        about = {"name": "Not so deep", "canvas": nested(50)}
+        self.add(self.bruno, study_id, about=about)
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        self.assertEqual(view["workflows"][0]["about"], about)
 
     def test_added_by_is_gone_once_that_person_is_not_in_the_study(self):
         study_id, _, _ = self.study()
@@ -918,6 +944,15 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual(self.pending("silo-b"), [("study", version)])
         self.add(self.bruno, study_id)
         self.assertEqual(self.pending("silo-b"), [("study", version), ("workflow", digest)])
+
+    def test_a_withdrawn_workflow_is_not_taken_again(self):
+        study_id, _, version = self.study()
+        digest = self.add(self.bruno, study_id, ask=False).json()["digest"]
+        self.call(self.bruno, "POST", f"/studies/{study_id}/workflows/{digest}/withdraw", status=204)
+        for ask in (True, False):
+            self.assertIn("withdrawn", self.add(self.bruno, study_id, 409, ask=ask).text)
+        self.assertEqual(self.pending(), [("study", version)])
+        self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-a/workflows/{digest}").status_code, 404)
 
     def test_who_cannot_ask(self):
         study_id, _, _ = self.study()

@@ -52,6 +52,7 @@ MAX_SEALED_TOKEN_CHARS = 16_384
 MAX_WORKFLOW_NODES = 1_000
 MAX_NAME_CHARS = 200
 MAX_CANVAS_BYTES = 256 * 1024
+MAX_LEVELS = 64
 
 Digest = Annotated[str, StringConstraints(pattern=r"^sha256:[0-9a-f]{64}$")]
 MemberId = Annotated[str, StringConstraints(min_length=1, max_length=MAX_ID_CHARS)]
