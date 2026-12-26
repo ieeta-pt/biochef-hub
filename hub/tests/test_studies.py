@@ -685,7 +685,7 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual([entry["member"] for entry in pending["acceptances"]], ["m-01", "m-02"])
         self.assertEqual(len(self.internal.get(INTERNAL + "/nodes/silo-b/pending").json()["acceptances"]), 2)
         self.assertEqual(self.internal.get(INTERNAL + "/nodes/silo-c/pending").json(),
-                         {"pending_approvals": [], "acceptances": []})
+                         {"pending_approvals": [], "acceptances": [], "ends": []})
         node = f"{INTERNAL}/nodes/silo-a/studies/{study_id}/versions/1"
         self.assertEqual(self.internal.get(node).json(), v1)
         self.assertEqual(self.internal.get(f"{INTERNAL}/nodes/silo-c/studies/{study_id}/versions/1").status_code, 404)
@@ -1628,27 +1628,31 @@ class StudiesTest(unittest.TestCase):
                   204)
 
     def ends(self, node):
-        return self.internal.get(f"{INTERNAL}/nodes/{node}/pending").json().get("ends", [])
+        return self.internal.get(f"{INTERNAL}/nodes/{node}/pending").json()["ends"]
 
-    def test_an_end_goes_to_every_node_a_version_names_until_the_versions_date(self):
+    def test_an_end_goes_to_every_node_a_version_names_until_the_last_date(self):
         study_id, v1, digest = self.study()
         only_a = [n for n in v1["nodes"] if n["node"] == "silo-a"]
-        self.call(self.ana, "POST", f"/studies/{study_id}/versions",
-                  self.version(study_id, 2, digest, nodes=only_a), 201)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", self.version(
+            study_id, 2, digest, nodes=only_a, ends_at="2029-01-01T00:00:00Z"), 201)
+        # silo-c is only in another study, which goes on.
+        other = self.create_from(self.draft(goal="Another study"))
+        self.call(self.ana, "POST", f"/studies/{other}/versions", self.version(
+            other, members=[{"member": "m-01", **self.joined[self.ana]}],
+            nodes=[{**v1["nodes"][0], "node": "silo-c"}]), 201)
         end = self.end(study_id, datetime.now(timezone.utc) + timedelta(days=1), version=2)
         self.send_end(study_id, end, 204)
         # silo-b left in version 2, and still holds version 1 approved: it has to stop too.
         self.assertEqual((self.ends("silo-a"), self.ends("silo-b"), self.ends("silo-c")),
                          ([end], [end], []))
-        self.assertNotIn("ends", self.internal.get(f"{INTERNAL}/nodes/silo-c/pending").json())
         # Taken again on every poll, as the node takes it well.
         self.assertEqual(self.ends("silo-a"), [end])
+        # Version 1 lasts a year longer than version 2, so silo-b needs the end until then.
         with self.database.session() as session:
-            after = datetime(2030, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
-            for node in ("silo-a", "silo-b"):
-                self.assertNotIn("ends", registry.pending_for(session, node, after))
-            before = datetime(2029, 12, 31, 23, 59, tzinfo=timezone.utc)
-            self.assertEqual(registry.pending_for(session, "silo-b", before)["ends"], [end])
+            for moment, ends in ((datetime(2029, 12, 31, 23, 59, tzinfo=timezone.utc), [end]),
+                                 (datetime(2030, 1, 1, 0, 0, 1, tzinfo=timezone.utc), [])):
+                with self.subTest(moment):
+                    self.assertEqual(registry.pending_for(session, "silo-b", moment)["ends"], ends)
 
     def test_two_ends_at_once_keep_the_earlier(self):
         if not os.environ.get("STUDIES_TEST_DATABASE_URL"):

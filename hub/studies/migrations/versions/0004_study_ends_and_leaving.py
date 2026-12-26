@@ -19,14 +19,14 @@ def upgrade() -> None:
     sa.Column('version', sa.Integer(), nullable=False),
     sa.Column('document', sa.LargeBinary(), nullable=False),
     sa.Column('ends_at', sa.DateTime(timezone=True), nullable=False),
-    sa.Column('version_ends_at', sa.DateTime(timezone=True), nullable=False),
+    sa.Column('needed_until', sa.DateTime(timezone=True), nullable=False),
     sa.Column('stored_at', sa.DateTime(timezone=True), nullable=False),
     sa.ForeignKeyConstraint(['study_id', 'version'], ['versions.study_id', 'versions.version'],
                             ondelete='CASCADE'),
     sa.PrimaryKeyConstraint('study_id', 'version')
     )
     with op.batch_alter_table('study_ends', schema=None) as batch_op:
-        batch_op.create_index(batch_op.f('ix_study_ends_version_ends_at'), ['version_ends_at'],
+        batch_op.create_index(batch_op.f('ix_study_ends_needed_until'), ['needed_until'],
                               unique=False)
 
     with op.batch_alter_table('join_requests', schema=None) as batch_op:

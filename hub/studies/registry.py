@@ -682,11 +682,14 @@ def end_study(session: Session, study_id: str, raw: dict, caller: Caller, now: d
         raise RegistryError(422, "the end is more than five minutes in the past")
     if held is not None and db.utc(held.ends_at) <= ends_at:
         raise RegistryError(409, "the study ends earlier already")
+    # A node left out of a shorter version may hold an earlier one, with a later date.
+    last = max(_time(_loaded(document)["ends_at"]) for document in session.scalars(
+        select(db.Version.document).where(db.Version.study_id == study_id)))
     if held is None:
         held = db.StudyEnd(study_id=study_id, version=end.version)
         session.add(held)
     held.document, held.ends_at, held.stored_at = _stored(raw), ends_at, now
-    held.version_ends_at = version_ends_at
+    held.needed_until = last
     study.ends_at = ends_at
     study.delete_after = ends_at + timedelta(days=keep_days)
     if ends_at <= now:
@@ -849,18 +852,16 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
         if (row.study_id, row.version) in live:
             acceptances.append({"study_id": row.study_id, "version": row.version,
                                 "member": row.member})
-    ends = []
-    for row in session.scalars(select(db.StudyEnd).where(db.StudyEnd.version_ends_at > now)
-                               .order_by(db.StudyEnd.stored_at)).all():
-        # Every node a version up to this one names: one that left in a later version still
-        # holds the earlier one approved.
-        if session.scalar(select(db.VersionNode).where(
-                db.VersionNode.study_id == row.study_id, db.VersionNode.version <= row.version,
-                db.VersionNode.node == node).limit(1)) is not None:
-            ends.append(_loaded(row.document))
-    # Left out while empty, as before there were ends: the coordinator reads none then.
-    answer = {"pending_approvals": pending, "acceptances": acceptances}
-    return answer | {"ends": ends} if ends else answer
+    # To every node a version up to the end's names: one left out of a later version still
+    # holds the earlier one approved.
+    ends = session.scalars(select(db.StudyEnd).where(
+        db.StudyEnd.needed_until > now,
+        select(db.VersionNode).where(db.VersionNode.study_id == db.StudyEnd.study_id,
+                                     db.VersionNode.version <= db.StudyEnd.version,
+                                     db.VersionNode.node == node).exists())
+        .order_by(db.StudyEnd.stored_at)).all()
+    return {"pending_approvals": pending, "acceptances": acceptances,
+            "ends": [_loaded(row.document) for row in ends]}
 
 
 def _named(session: Session, study_id: str, version: int, node: str) -> db.Version:

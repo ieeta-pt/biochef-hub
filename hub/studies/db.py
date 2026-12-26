@@ -126,8 +126,9 @@ class StudyEnd(Base):
     version: Mapped[int] = mapped_column(Integer, primary_key=True)
     document: Mapped[bytes] = mapped_column(LargeBinary)
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
-    # The version's own end: after it, nodes stop by themselves and are not sent this.
-    version_ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    # The latest date of that version and those before it. After it every node has stopped by
+    # itself, and none is sent this.
+    needed_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 

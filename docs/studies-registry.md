@@ -95,7 +95,7 @@ The versions do not change, since they are signed. Until there is one without th
 
 | Route | What |
 |---|---|
-| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll. A workflow only once its nodes were asked. `ends`, when there are any, holds the study ends as their proposers signed them (below) |
+| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll. A workflow only once its nodes were asked. `ends` holds the study ends as their proposers signed them (below) |
 | `GET /nodes/{node}/studies/{id}/versions/{v}` | A version that names the node |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The version's acceptances, each with this node's sealed token if it names one |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/joining` | The draft and the accepted join requests, for the node's own checks |
@@ -105,7 +105,7 @@ The versions do not change, since they are signed. Until there is one without th
 
 Once a node approves a version, older versions it never decided leave its pending list, as the agent marks them superseded.
 
-A study end goes to every node that a version up to the one it names names, not only to the nodes of the latest: a node left out of version 2 may still hold version 1 approved, and has to stop too. It goes on every poll, since a node takes the same end well, until the date of the version it names has passed, when the node stops by itself.
+A study end goes to every node that a version up to the one it names names, not only to the nodes of the latest: a node left out of version 2 may still hold version 1 approved, and has to stop too. It goes on every poll, since a node takes the same end well, until the latest date among those versions has passed, when every node has stopped by itself.
 
 A decision is kept only if it verifies with the node's signing key in the site list, read from the registry the list is published to and checked with the list's own public key. With no list in date, the answer is 503 and the coordinator tries again.
 
