@@ -39,11 +39,12 @@ Every call carries the member's ID token from the editor's login, checked as the
 | `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own. It is deleted |
 | `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
 | `POST /studies/{id}/versions` | The proposer: a version they signed |
+| `POST /studies/{id}/end` | The proposer: the study's signed end, before the date of its version (below). 204 |
 | `POST /studies/{id}/versions/{v}/acceptances` | Every member, those who only receive results too: their signed acceptance, and a sealed token for each node it names, if any |
 | `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}`, and optionally `about` and `ask` (below) |
 | `POST /studies/{id}/workflows/{digest}/ask` | A member who runs jobs under the workflow's version: asks its nodes to approve a workflow that was shared without asking. Asking again does nothing. 409 once it is withdrawn or the study has ended |
 | `POST /studies/{id}/workflows/{digest}/withdraw` | Whoever added it, or the proposer |
-| `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out. Each version also has `stored_at`, and each workflow `about`, `added_by` (the member name of who added it in that version, never their login, and `null` once they are no longer in the study), `added_at` and `asked_at` (`null` until its nodes are asked) |
+| `GET /studies/{id}` | The study's members: everything, with each node's decisions as the node signed them and the latest statement. Sealed tokens stay out. Each version also has `stored_at`, and each workflow `about`, `added_by` (the member name of who added it in that version, never their login, and `null` once they are no longer in the study), `added_at` and `asked_at` (`null` until its nodes are asked). `end` is the study's end for its latest version, or `null` if there is none |
 
 A study someone is not in answers 404, as one that doesn't exist does.
 
@@ -63,11 +64,33 @@ The email is plain text in English, sent once the invitation is kept and with no
 
 `ask` is `true` unless the body says otherwise, and then the workflow goes to its nodes as it always did. With `false` the workflow stays in the study for its members to see, and no node gets it until a member asks with `/ask`. The same workflow sent again to the same version answers its digest and keeps its first `about`; sent without `ask`, or with `true`, it is asked if it was not yet. `false` never takes a request back. A withdrawn workflow is not taken again: 409.
 
+### Ending a study
+
+A study ends at the date of its latest version. Its proposer can end it sooner with a **study end** they sign with the draft's key (below), so that each node can tell the proposer ended it, and not the coordinator. From its `ends_at` on, the registry treats the study as ended, as it does at the version's date: it takes no workflow, request to the nodes, acceptance or invitation (409, `the study has ended`), keeps it for reading only, and deletes it `STUDIES_KEEP_ENDED_DAYS` days later. Ending it now cancels the invitations not used yet, and deletes their addresses. An end set for later leaves them valid until then.
+
+An ended study can open again. Until it is deleted, the proposer may sign a new version with another date, which takes the study up again: nothing runs before its members accept it and each node approves it again. `end` is then `null`, as the end was for the versions before.
+
+The checks on an end, in this order:
+
+| What is wrong | Answer |
+|---|---|
+| Not the proposer | 403, `only the proposer ends the study` |
+| Its form, another study, or another signature | 422 |
+| The study has no version yet | 409, `the study has no version yet` |
+| The same end again | 204, and nothing changes, also once the study has ended |
+| `version` is not the latest | 409, with the latest's number |
+| The study has ended | 409, `the study has ended` |
+| `ends_at` is after the version's | 422, `a later end is a new version of the study` |
+| `ends_at` is more than five minutes ago | 422 |
+| An end for this version ends at the same time or earlier already | 409, `the study ends earlier already` |
+
+Two ends at once are taken one after the other, so the earlier stays.
+
 ## The coordinator's API
 
 | Route | What |
 |---|---|
-| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll. A workflow only once its nodes were asked |
+| `GET /nodes/{node}/pending` | The versions and workflows the node has not decided, and the acceptances of those versions, in the shapes of the agent API's poll. A workflow only once its nodes were asked. `ends`, when there are any, holds the study ends as their proposers signed them (below) |
 | `GET /nodes/{node}/studies/{id}/versions/{v}` | A version that names the node |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/acceptances` | The version's acceptances, each with this node's sealed token if it names one |
 | `GET /nodes/{node}/studies/{id}/versions/{v}/joining` | The draft and the accepted join requests, for the node's own checks |
@@ -76,6 +99,8 @@ The email is plain text in English, sent once the invitation is kept and with no
 | `GET /studies/{id}/statement` | The signed statement of the study's newest version |
 
 Once a node approves a version, older versions it never decided leave its pending list, as the agent marks them superseded.
+
+A study end goes to every node that a version up to the one it names names, not only to the nodes of the latest: a node left out of version 2 may still hold version 1 approved, and has to stop too. It goes on every poll, since a node takes the same end well, until the date of the version it names has passed, when the node stops by itself.
 
 A decision is kept only if it verifies with the node's signing key in the site list, read from the registry the list is published to and checked with the list's own public key. With no list in date, the answer is 503 and the coordinator tries again.
 
@@ -103,6 +128,14 @@ A draft and a version may each have a `name` and a `starts_at`, and both are sig
  "at": "2026-12-18T10:05:00Z", "signature": {"alg": "ES256", "sig": "…"}}
 ```
 
+**Study end** (`biochef.study-end.v1`), signed by the proposer with the draft's key. `version` is the study's latest version: the end holds for it and for those before it. A later version brings its own date. Without it, a node that took the end and then a new version could not tell which came first, and an ended study could never be made longer.
+
+```json
+{"schema": "biochef.study-end.v1", "study_id": "sha256:…", "version": 1,
+ "ends_at": "2027-01-15T18:00:00Z", "at": "2027-01-15T18:00:00Z",
+ "signature": {"alg": "ES256", "sig": "…"}}
+```
+
 **Statement** (`biochef.study-statement.v1`), signed by the registry with Ed25519 over its RFC 8785 form, base64url without padding. It is signed again once half its time has gone.
 
 ```json
@@ -119,6 +152,7 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 - **Join requests:** for this study, with a valid invitation of the same role, or from someone with a join request there already and the same role; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
 - **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
+- **Study ends:** as the table above gives.
 - **Acceptances:** by the member themselves, signed with the key they joined with, for that version's digest, with one sealed token for each node it names, if any. Tokens and licences only for nodes the version names. A later one replaces an earlier one. None after the study ends.
 - **Decisions:** signed by a node on the site list, about a version that names that node, or about a workflow of such a version. A decision on a workflow names that version by its digest (`study_digest`), because the same workflow can be in several studies. The same `decision_id` with other content is refused.
 

@@ -109,6 +109,25 @@ class VersionNode(Base):
     )
 
 
+class StudyEnd(Base):
+    """The proposer's signed end of a study, for one version and those before it."""
+
+    __tablename__ = "study_ends"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["study_id", "version"], ["versions.study_id", "versions.version"], ondelete="CASCADE"
+        ),
+    )
+
+    study_id: Mapped[str] = mapped_column(String(71), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    document: Mapped[bytes] = mapped_column(LargeBinary)
+    ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # The version's own end: after it, nodes stop by themselves and are not sent this.
+    version_ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class Acceptance(Base):
     __tablename__ = "acceptances"
     __table_args__ = (UniqueConstraint("study_id", "version", "member"),)

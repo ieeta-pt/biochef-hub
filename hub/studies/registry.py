@@ -624,6 +624,56 @@ def withdraw_workflow(session: Session, study_id: str, digest: str, caller: Call
     row.withdrawn = True
 
 
+# Ending a study before its date
+
+END_LATE_BY = timedelta(minutes=5)
+
+
+def end_study(session: Session, study_id: str, raw: dict, caller: Caller, now: datetime,
+              keep_days: int) -> None:
+    """The proposer's signed end, checked in the order docs/studies-registry.md gives."""
+    study = _study(session, study_id)
+    if study.proposer != caller.person:
+        raise RegistryError(403, "only the proposer ends the study")
+    end = parse(documents.StudyEnd, raw)
+    if end.study_id != study_id:
+        raise RegistryError(422, "the end is of another study")
+    if not documents.es256_valid(_loaded(study.draft)["proposer"]["signing_key"], raw):
+        raise RegistryError(422, "the end is not signed with the proposer's signing key")
+    # Two ends at once: the second waits here for the first, and then sees it.
+    study = session.scalar(select(db.Study).where(db.Study.study_id == study_id)
+                           .with_for_update().execution_options(populate_existing=True))
+    latest = _latest(session, study_id)
+    if latest is None:
+        raise RegistryError(409, "the study has no version yet")
+    held = session.get(db.StudyEnd, (study_id, end.version))
+    if held is not None and held.document == _stored(raw):
+        return
+    if end.version != latest.version:
+        raise RegistryError(409, f"the latest version is {latest.version}")
+    if _ended(study, now):
+        raise RegistryError(409, "the study has ended")
+    ends_at = _time(end.ends_at)
+    version_ends_at = _time(_loaded(latest.document)["ends_at"])
+    if ends_at > version_ends_at:
+        raise RegistryError(422, "a later end is a new version of the study")
+    if ends_at < now - END_LATE_BY:
+        raise RegistryError(422, "the end is more than five minutes in the past")
+    if held is not None and db.utc(held.ends_at) <= ends_at:
+        raise RegistryError(409, "the study ends earlier already")
+    if held is None:
+        held = db.StudyEnd(study_id=study_id, version=end.version)
+        session.add(held)
+    held.document, held.ends_at, held.stored_at = _stored(raw), ends_at, now
+    held.version_ends_at = version_ends_at
+    study.ends_at = ends_at
+    study.delete_after = ends_at + timedelta(days=keep_days)
+    if ends_at <= now:
+        session.execute(update(db.Invitation).where(
+            db.Invitation.study_id == study_id, *_open(now)).values(canceled_at=now, email=None),
+            execution_options={"synchronize_session": False})
+
+
 # Reading
 
 
@@ -693,8 +743,11 @@ def study_view(session: Session, study_id: str, caller: Caller) -> dict:
                                        if adder and adder[0] != "pending" else None),
                           "added_at": _when(row.stored_at), "asked_at": _when(row.asked_at),
                           "nodes": _per_node(nodes, _decisions(session, study_id, row.digest))})
+    latest = _latest(session, study_id)
+    end = latest and session.get(db.StudyEnd, (study_id, latest.version))
     return {"study_id": study_id, "role": place[0],
             "draft": _loaded(study.draft), "versions": versions, "workflows": workflows,
+            "end": _loaded(end.document) if end else None,
             "statement": _statement_view(session, study_id)}
 
 
@@ -775,7 +828,18 @@ def pending_for(session: Session, node: str, now: datetime) -> dict:
         if (row.study_id, row.version) in live:
             acceptances.append({"study_id": row.study_id, "version": row.version,
                                 "member": row.member})
-    return {"pending_approvals": pending, "acceptances": acceptances}
+    ends = []
+    for row in session.scalars(select(db.StudyEnd).where(db.StudyEnd.version_ends_at > now)
+                               .order_by(db.StudyEnd.stored_at)).all():
+        # Every node a version up to this one names: one that left in a later version still
+        # holds the earlier one approved.
+        if session.scalar(select(db.VersionNode).where(
+                db.VersionNode.study_id == row.study_id, db.VersionNode.version <= row.version,
+                db.VersionNode.node == node).limit(1)) is not None:
+            ends.append(_loaded(row.document))
+    # Left out while empty, as before there were ends: the coordinator reads none then.
+    answer = {"pending_approvals": pending, "acceptances": acceptances}
+    return answer | {"ends": ends} if ends else answer
 
 
 def _named(session: Session, study_id: str, version: int, node: str) -> db.Version:
