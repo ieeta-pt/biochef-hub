@@ -202,6 +202,11 @@ def members_app(settings: Settings, database: db.Database | None = None) -> Fast
     def end(request: Request, member: CurrentMember, study_id: StudyId, body: Document) -> None:
         run(request, lambda s: registry.end_study(s, study_id, body, member, now(), keep))
 
+    @router.post("/studies/{study_id}/leave", status_code=204,
+                 summary="A confirmed member leaves the study")
+    def leave(request: Request, member: CurrentMember, study_id: StudyId) -> None:
+        run(request, lambda s: registry.leave(s, study_id, member, now()))
+
     @router.post("/studies/{study_id}/versions/{version}/acceptances", status_code=204,
                  summary="A member's signed acceptance, with a sealed token for each node")
     def acceptance(request: Request, member: CurrentMember, study_id: StudyId, version: int,

@@ -1,4 +1,4 @@
-"""ending a study before its date
+"""ending a study before its date, and members who left
 
 Revision ID: 0004
 Revises: 0003
@@ -29,6 +29,11 @@ def upgrade() -> None:
         batch_op.create_index(batch_op.f('ix_study_ends_version_ends_at'), ['version_ends_at'],
                               unique=False)
 
+    with op.batch_alter_table('join_requests', schema=None) as batch_op:
+        batch_op.add_column(sa.Column('left_at', sa.DateTime(timezone=True), nullable=True))
+
 
 def downgrade() -> None:
+    with op.batch_alter_table('join_requests', schema=None) as batch_op:
+        batch_op.drop_column('left_at')
     op.drop_table('study_ends')

@@ -57,6 +57,9 @@ class JoinRequest(Base):
     document: Mapped[bytes] = mapped_column(LargeBinary)
     accepted: Mapped[bool] = mapped_column(Boolean, default=False)
     stored_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # A member who left. The request stays: the versions that name them are signed, and a
+    # node that has not checked one yet needs it.
+    left_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Invitation(Base):

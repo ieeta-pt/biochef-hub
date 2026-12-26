@@ -1695,6 +1695,89 @@ class StudiesTest(unittest.TestCase):
         self.assertFalse(documents.es256_valid(member, end))
         self.assertFalse(documents.es256_valid(proposer, {**end, "version": 2}))
 
+    def test_a_member_leaves_and_the_proposer_sees_when(self):
+        study_id, _, digest = self.study()
+        path = f"/studies/{study_id}"
+        workflow = self.add(self.bruno, study_id).json()["digest"]
+        node = f"{INTERNAL}/nodes/silo-a/studies/{study_id}/versions/1/joining"
+        joining = self.internal.get(node).json()
+        self.assertIn("leave the study instead",
+                      self.call(self.bruno, "DELETE", f"{path}/join-requests/mine", status=409).text)
+        self.assertIn("whoever created the study ends it",
+                      self.call(self.ana, "POST", f"{path}/leave", status=409).text)
+        self.call(self.mallory, "POST", f"{path}/leave", status=404)
+        self.join(self.mallory, study_id, accept=False)
+        self.call(self.mallory, "POST", f"{path}/leave", status=404)
+        self.call(self.bruno, "POST", f"{path}/leave", status=204)
+
+        requests_ = {r["join_request"]["ls_aai_id"]: r for r in self.call(
+            self.ana, "GET", f"{path}/join-requests", status=200).json()}
+        self.assertIsNotNone(requests_["bruno"]["left_at"])
+        self.assertIsNone(requests_["carla"]["left_at"])
+        self.assertNotIn(study_id, [s["study_id"] for s in self.listed(self.bruno)])
+        self.assertIsNone(self.call(self.ana, "GET", path, status=200).json()
+                          ["workflows"][0]["added_by"])
+        for method, route, body in (
+            ("GET", "", None), ("GET", "/draft", None), ("GET", "/join-requests", None),
+            ("DELETE", "/join-requests/mine", None), ("POST", "/leave", None),
+            ("POST", "/versions/1/acceptances",
+             self.acceptance(self.bruno, "m-02", study_id, 1, digest)),
+            ("POST", "/workflows", {"study_version": 1, "workflow": self.WORKFLOW}),
+            ("POST", f"/workflows/{workflow}/ask", None),
+            ("POST", f"/workflows/{workflow}/withdraw", None),
+        ):
+            with self.subTest(route or "/", method=method):
+                self.call(self.bruno, method, path + route, body, 404)
+        # The proposer's own routes answer him as anyone else not in the study.
+        dora = Person(self.issuer, "dora")
+        for method, route, body in (
+            ("GET", "/invitations", None),
+            ("POST", "/invitations", {"email": "dora@example.org", "role": "runs_jobs"}),
+            ("POST", "/versions", self.version(study_id, 2, digest)),
+            ("POST", "/end", self.end(study_id, datetime.now(timezone.utc))),
+        ):
+            with self.subTest(route, method=method):
+                self.assertEqual(self.call(self.bruno, method, path + route, body).status_code,
+                                 self.call(dora, method, path + route, body).status_code)
+        for decision in ("accept", "refuse"):
+            self.call(self.ana, "POST",
+                      f"{path}/join-requests/{requests_['bruno']['digest']}/{decision}",
+                      status=404)
+        self.assertEqual(self.internal.get(node).json(), joining)
+        self.assertIn("m-02 has no accepted join request", self.call(
+            self.ana, "POST", f"{path}/versions", self.version(study_id, 2, digest), 422).text)
+        self.call(self.ana, "POST", f"{path}/versions", self.version(study_id, 2, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]},
+            {"member": "m-02", "result_key": self.carla.result_key}]), 201)
+
+    def test_who_left_comes_back_with_a_new_invitation_only(self):
+        study_id = self.create()
+        path = f"/studies/{study_id}/join-requests"
+        request = self.join_request(self.bruno, study_id)
+        secret = self.invite(study_id, email="bruno@example.org")
+        digest = self.call(self.bruno, "POST", path, {"join_request": request, "secret": secret},
+                           201).json()["digest"]
+        self.call(self.ana, "POST", f"{path}/{digest}/accept", status=204)
+        self.call(self.bruno, "POST", f"/studies/{study_id}/leave", status=204)
+        for body in ({"join_request": request, "secret": secret}, {"join_request": request}):
+            with self.subTest(secret="secret" in body):
+                self.assertIn("not valid", self.call(self.bruno, "POST", path, body, 404).text)
+
+        # With the same keys, and with others.
+        for person in (self.bruno, Person(self.issuer, "bruno")):
+            with self.subTest(same_keys=person is self.bruno):
+                again = self.join_request(person, study_id, at="2026-12-19T10:00:00Z")
+                digest = self.call(person, "POST", path, {
+                    "join_request": again, "secret": self.invite(study_id)}, 201).json()["digest"]
+                self.call(self.ana, "POST", f"{path}/{digest}/accept", status=204)
+                self.call(person, "GET", f"/studies/{study_id}", status=200)
+                self.assertIsNone(self.call(person, "GET", path, status=200).json()[0]["left_at"])
+                self.call(person, "POST", f"/studies/{study_id}/leave", status=204)
+        # Each invitation stays with the request it was used for.
+        used = [i["join_request"] for i in self.call(
+            self.ana, "GET", f"/studies/{study_id}/invitations", status=200).json()]
+        self.assertEqual(len(set(used)), 3)
+
 
 class SiteListReaderTest(unittest.TestCase):
     """The node keys come from the signed site list in a registry."""

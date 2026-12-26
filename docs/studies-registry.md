@@ -35,11 +35,12 @@ Every call carries the member's ID token from the editor's login, checked as the
 | `POST /studies/{id}/invitations/decline` | Anyone logged in, with `{"secret": "…"}`: the invitation is declined, and the proposer sees it |
 | `GET /invitations` | The invitations not used yet for the email in the caller's ID token, unless the token says `email_verified: false`: each study's `name` (or its goal), `invited_by` and `expires_at`. Neither the draft nor the secret |
 | `POST /studies/{id}/join-requests` | `{"join_request": {…}, "secret": "…"}`: a join request signed with the person's own key, with an invitation's secret, which it uses up. Without a secret, only who has a join request in the study already, with the same role: new keys replace theirs, and the proposer looks again |
-| `GET /studies/{id}/join-requests` | The proposer sees every one, anyone else only their own |
-| `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own. It is deleted |
+| `GET /studies/{id}/join-requests` | The proposer sees every one, with `left_at` (`null` for who is in the study), anyone else only their own |
+| `DELETE /studies/{id}/join-requests/mine` | Withdraws one's own, while it is not accepted yet. It is deleted. A member who is in already answers 409: they leave instead |
 | `POST /studies/{id}/join-requests/{digest}/accept`, `/refuse` | The proposer. A refused request is deleted |
 | `POST /studies/{id}/versions` | The proposer: a version they signed |
 | `POST /studies/{id}/end` | The proposer: the study's signed end, before the date of its version (below). 204 |
+| `POST /studies/{id}/leave` | A member who was accepted, with no body: they leave (below). 204. The proposer answers 409: they end the study instead |
 | `POST /studies/{id}/versions/{v}/acceptances` | Every member, those who only receive results too: their signed acceptance, and a sealed token for each node it names, if any |
 | `POST /studies/{id}/workflows` | A member who runs jobs under that version: `{"study_version": v, "workflow": {...}}`, and optionally `about` and `ask` (below) |
 | `POST /studies/{id}/workflows/{digest}/ask` | A member who runs jobs under the workflow's version: asks its nodes to approve a workflow that was shared without asking. Asking again does nothing. 409 once it is withdrawn or the study has ended |
@@ -64,7 +65,7 @@ The email is plain text in English, sent once the invitation is kept and with no
 
 `ask` is `true` unless the body says otherwise, and then the workflow goes to its nodes as it always did. With `false` the workflow stays in the study for its members to see, and no node gets it until a member asks with `/ask`. The same workflow sent again to the same version answers its digest and keeps its first `about`; sent without `ask`, or with `true`, it is asked if it was not yet. `false` never takes a request back. A withdrawn workflow is not taken again: 409.
 
-### Ending a study
+### Ending a study, and leaving it
 
 A study ends at the date of its latest version. Its proposer can end it sooner with a **study end** they sign with the draft's key (below), so that each node can tell the proposer ended it, and not the coordinator. From its `ends_at` on, the registry treats the study as ended, as it does at the version's date: it takes no workflow, request to the nodes, acceptance or invitation (409, `the study has ended`), keeps it for reading only, and deletes it `STUDIES_KEEP_ENDED_DAYS` days later. Ending it now cancels the invitations not used yet, and deletes their addresses. An end set for later leaves them valid until then.
 
@@ -85,6 +86,10 @@ The checks on an end, in this order:
 | An end for this version ends at the same time or earlier already | 409, `the study ends earlier already` |
 
 Two ends at once are taken one after the other, so the earlier stays.
+
+A member who was accepted can leave. Their join request is kept, with when they left: the versions that name them are signed, and a node that has not checked one yet still needs it, so `/joining` goes on giving it. For everything else they are not in the study any more: it leaves their `GET /studies`, each route of the study answers them as it answers anyone not in it, the workflows they added show `added_by` as `null`, and a new version that lists them is refused. The proposer can neither accept nor refuse their request (404). To come back they need a new invitation, also with the same keys: their old request, sent again with the secret it used or with none, answers 404, `this invitation is not valid`.
+
+The versions do not change, since they are signed. Until there is one without them, nodes go on taking what they sign under the versions that name them.
 
 ## The coordinator's API
 
@@ -151,7 +156,7 @@ Nodes check everything again. These checks keep wrong documents out of what the 
 - **Drafts:** signed with the proposer's key, and the proposer's binding token ties those keys to the person calling. A name, if any, is one plain line.
 - **Join requests:** for this study, with a valid invitation of the same role, or from someone with a join request there already and the same role; signed with the key they carry; and the binding token ties those keys to the person calling. Nobody files another person's keys.
 - **Binding tokens:** signed by a trusted issuer, issued to the editor, their nonce the hash of the keys (`biochef.member-keys.v1`), about the person calling. Not their expiry: a binding token stays valid while its issuer still publishes the key that signed it.
-- **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role.
+- **Versions:** only from the proposer, signed with the draft's key, for this study, numbered one after the latest, `previous_digest` the latest one's digest, and never changed once kept. Each member is the proposer with the draft's keys, or someone whose join request was accepted with the same keys and role and who has not left.
 - **Study ends:** as the table above gives.
 - **Acceptances:** by the member themselves, signed with the key they joined with, for that version's digest, with one sealed token for each node it names, if any. Tokens and licences only for nodes the version names. A later one replaces an earlier one. None after the study ends.
 - **Decisions:** signed by a node on the site list, about a version that names that node, or about a workflow of such a version. A decision on a workflow names that version by its digest (`study_digest`), because the same workflow can be in several studies. The same `decision_id` with other content is refused.

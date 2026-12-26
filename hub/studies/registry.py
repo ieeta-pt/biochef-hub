@@ -86,7 +86,7 @@ def _place(session: Session, study: db.Study, person: str) -> tuple[str, dict] |
         return "proposer", _loaded(study.draft)["proposer"]
     request = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study.study_id, db.JoinRequest.person == person))
-    if request is None:
+    if request is None or request.left_at is not None:
         return None
     return ("member" if request.accepted else "pending"), _loaded(request.document)
 
@@ -380,7 +380,8 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     held = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
     if secret is None:
-        if held is None:
+        # Who left comes back with a new invitation only, with the same keys or others.
+        if held is None or held.left_at is not None:
             raise RegistryError(404, NOT_VALID)
         if held.digest == digest:
             return digest
@@ -389,7 +390,7 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     else:
         row = _by_secret(session, secret)
         if (row is not None and row.join_request == digest
-                and held is not None and held.digest == digest):
+                and held is not None and held.digest == digest and held.left_at is None):
             # The same request again: the first answer may have been lost.
             return digest
         row = _valid(session, study, secret, now)
@@ -403,7 +404,9 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
     if held is not None:
         # New keys, or another role from a new invitation: the proposer looks again. The
         # invitation stays with who used it, so its address is still beside their request.
-        _of_request(session, study_id, held.digest, join_request=digest)
+        # One used before they left stays with the request it was used for.
+        if held.left_at is None:
+            _of_request(session, study_id, held.digest, join_request=digest)
         session.delete(held)
         session.flush()
     session.add(db.JoinRequest(digest=digest, study_id=study_id, person=caller.person,
@@ -414,14 +417,15 @@ def file_join_request(session: Session, study_id: str, body: dict, caller: Calle
 
 def _join_request_view(row: db.JoinRequest) -> dict:
     return {"digest": row.digest, "role": row.role, "accepted": row.accepted,
-            "join_request": _loaded(row.document)}
+            "left_at": _when(row.left_at), "join_request": _loaded(row.document)}
 
 
 def join_requests(session: Session, study_id: str, caller: Caller) -> list[dict]:
     study = _study(session, study_id)
     query = select(db.JoinRequest).where(db.JoinRequest.study_id == study_id)
     if study.proposer != caller.person:
-        query = query.where(db.JoinRequest.person == caller.person)
+        query = query.where(db.JoinRequest.person == caller.person,
+                            db.JoinRequest.left_at.is_(None))
     rows = session.scalars(query.order_by(db.JoinRequest.stored_at)).all()
     if not rows and study.proposer != caller.person:
         raise RegistryError(404, "no such study")
@@ -434,7 +438,7 @@ def decide_join_request(session: Session, study_id: str, digest: str, caller: Ca
     if study.proposer != caller.person:
         raise RegistryError(403, "only the proposer accepts or refuses join requests")
     row = session.get(db.JoinRequest, digest)
-    if row is None or row.study_id != study_id:
+    if row is None or row.study_id != study_id or row.left_at is not None:
         raise RegistryError(404, "no such join request")
     _of_request(session, study_id, digest, email=None)
     if accept:
@@ -448,9 +452,25 @@ def withdraw_join_request(session: Session, study_id: str, caller: Caller) -> No
     _study(session, study_id)
     row = session.scalar(select(db.JoinRequest).where(
         db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
-    if row is None:
+    if row is None or row.left_at is not None:
         raise RegistryError(404, "no such join request")
+    if row.accepted:
+        # A member who goes is kept as having left, beside the versions that name them.
+        raise RegistryError(409, "leave the study instead")
     session.delete(row)
+
+
+def leave(session: Session, study_id: str, caller: Caller, now: datetime) -> None:
+    """A confirmed member leaves. Their request stays, with when they left: nodes still
+    check the signed versions that name them against it."""
+    study = _study(session, study_id)
+    if study.proposer == caller.person:
+        raise RegistryError(409, "whoever created the study ends it")
+    row = session.scalar(select(db.JoinRequest).where(
+        db.JoinRequest.study_id == study_id, db.JoinRequest.person == caller.person))
+    if row is None or not row.accepted or row.left_at is not None:
+        raise RegistryError(404, "no such study")
+    row.left_at = now
 
 
 # Versions, acceptances and workflows
@@ -482,7 +502,8 @@ def store_version(session: Session, study_id: str, raw: dict, caller: Caller, no
         raise RegistryError(422, "the version is not signed with the proposer's signing key")
 
     accepted = session.scalars(select(db.JoinRequest).where(
-        db.JoinRequest.study_id == study_id, db.JoinRequest.accepted)).all()
+        db.JoinRequest.study_id == study_id, db.JoinRequest.accepted,
+        db.JoinRequest.left_at.is_(None))).all()
     joined = [(row.role, _loaded(row.document)) for row in accepted]
     used = set()
     for entry in raw["members"]:
@@ -755,7 +776,7 @@ def my_studies(session: Session, caller: Caller) -> list[dict]:
     rows = session.scalars(select(db.Study).where(db.Study.proposer == caller.person)).all()
     joined = session.execute(select(db.Study, db.JoinRequest.accepted).join(
         db.JoinRequest, db.JoinRequest.study_id == db.Study.study_id)
-        .where(db.JoinRequest.person == caller.person)).all()
+        .where(db.JoinRequest.person == caller.person, db.JoinRequest.left_at.is_(None))).all()
     out = [(row, "proposer") for row in rows]
     out += [(row, "member" if accepted else "pending") for row, accepted in joined]
     listed = []
