@@ -5,6 +5,10 @@ Run from hub/: python -m unittest tests.test_sitelist
 
 import base64
 import json
+import os
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -15,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from mirror.mirror import MirrorError
+from sitelist import sitelist
 from sitelist.sitelist import SITE_LIST_REPOSITORY, SiteListError, build, check, publish, sign, verify
 from tests import test_mirror
 
@@ -148,6 +153,7 @@ class SiteListTest(unittest.TestCase):
             ({"size": {**size, "from": 1000, "to": 100}}, "size to is not larger than from"),
             ({"size": {**size, "from": 100, "to": 100}}, "size to is not larger than from"),
             ({"size": {**size, "from": 0, "to": 0}}, "size.to: "),
+            ({"size": {**size, "from": 0, "to": 1}}, "size.to: "),
             ({"size": {**size, "from": -10}}, "size.from: "),
             ({"size": {**size, "from": 10.0}}, "size runs between powers of ten"),
             ({"size": {**size, "from": 0.0}}, "size runs between powers of ten"),
@@ -169,6 +175,16 @@ class SiteListTest(unittest.TestCase):
             with self.subTest(change):
                 self.put("silo-a.json", {**SILO_A, "datasets": [{**a_dataset, **change}]})
                 self.refused("silo-a.json: ", message)
+
+    def test_a_list_is_read_without_the_rest_of_the_hub(self):
+        # The studies registry's image has only this folder and its own.
+        with tempfile.TemporaryDirectory() as alone:
+            shutil.copytree(Path(sitelist.__file__).parent, Path(alone, "sitelist"),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+            read = subprocess.run([sys.executable, "-c", "from sitelist.sitelist import verify"],
+                                  cwd=alone, env={**os.environ, "PYTHONPATH": alone},
+                                  capture_output=True, text=True)
+        self.assertEqual(read.returncode, 0, read.stderr)
 
     def test_a_file_from_before_still_passes_with_a_warning(self):
         a, b = check(self.nodes)

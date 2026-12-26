@@ -199,7 +199,7 @@ Each dataset in a node's file has an `id` and a `title`, and may have:
 - `data_type`, one of the BioChef types in `hub/utils/type_definitions.py`, such as `VCF`. The check warns of every dataset without one.
 - `references`, up to 8 short texts, such as `GRCh38` or `UCUM`.
 - `use_conditions`, up to 8, each with a `label`, one sentence, and an optional `code`, such as `DUO:0000042`.
-- `size`, a range such as `{"unit": "people", "from": 100, "to": 1000}`, with `unit` one of `people`, `samples`, `records` or `files`. `from` and `to` are powers of ten, `from` may be 0, and `to` is the larger. An exact number is refused, because it can say that one person is in the data.
+- `size`, a range such as `{"unit": "people", "from": 100, "to": 1000}`, with `unit` one of `people`, `samples`, `records` or `files`. `from` and `to` are powers of ten, `from` may be 0, and `to` is the larger and at least 10. An exact number is refused, because it can say that one person is in the data.
 
 Every text is one line, with no space around it. The list carries these fields as they came. Everyone who reads the list sees them, so nothing in a dataset's description may be about a person or a small group of people.
 

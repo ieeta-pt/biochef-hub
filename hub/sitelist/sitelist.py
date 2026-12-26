@@ -28,8 +28,6 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PrivateKey, X25519PublicKey
 
-from utils.type_definitions import get_type_definitions
-
 
 NODE_SCHEMA = "biochef.node.v1"
 SITE_LIST_SCHEMA = "biochef.site-list.v1"
@@ -43,7 +41,6 @@ DEFAULT_DAYS = 30
 
 BECH32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 DIGEST = r"^sha256:[0-9a-f]{64}\Z"
-TYPES = {type_def["id"] for type_def in get_type_definitions()}
 SIZE_UNITS = ["people", "samples", "records", "files"]
 SCOPES = {"openid", "offline_access", "ga4gh_passport_v1"}
 """What a node may ask of a member's token. Any other scope is a change here first."""
@@ -98,7 +95,8 @@ NODE_FILE = {
                         "properties": {
                             "unit": {"enum": SIZE_UNITS},
                             "from": {"type": "integer", "minimum": 0},
-                            "to": {"type": "integer", "minimum": 1},
+                            # From 0 to 1 says almost as much as an exact number.
+                            "to": {"type": "integer", "minimum": 10},
                         },
                     },
                 },
@@ -125,6 +123,13 @@ class Node:
     """As the node's own page shows them, for the reviewer to compare."""
     warnings: tuple[str, ...] = ()
     """What `check` says of a file it still takes."""
+
+
+def _types() -> set[str]:
+    # Not at the top: the studies registry's image has this module and not utils/, because
+    # it reads a signed list and never a node's file.
+    from utils.type_definitions import get_type_definitions
+    return {type_def["id"] for type_def in get_type_definitions()}
 
 
 def _power_of_ten(number: Any, or_zero: bool = False) -> bool:
@@ -207,7 +212,7 @@ def _read_node(path: Path) -> Node:
                   for name in ("label", "code") if name in condition]
         if "data_type" not in dataset:
             warnings.append(f"{where} has no data_type")
-        elif dataset["data_type"] not in TYPES:
+        elif dataset["data_type"] not in _types():
             problems.append(f"{where}: data_type {dataset['data_type']!r} is not a BioChef type")
         size = dataset.get("size")
         if size is not None:
