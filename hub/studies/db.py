@@ -154,8 +154,11 @@ class Acceptance(Base):
 
 
 class Workflow(Base):
+    """A workflow in one version of a study. The same one can be in several versions, and its
+    nodes decide on it again in each."""
+
     __tablename__ = "workflows"
-    __table_args__ = (UniqueConstraint("study_id", "digest"),)
+    __table_args__ = (UniqueConstraint("study_id", "study_version", "digest"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     study_id: Mapped[str] = mapped_column(
@@ -183,6 +186,8 @@ class Decision(Base):
     study_id: Mapped[str] = mapped_column(
         ForeignKey("studies.study_id", ondelete="CASCADE"), index=True
     )
+    # The version it is about, or the one it decides a workflow for.
+    study_version: Mapped[int] = mapped_column(Integer)
     subject_type: Mapped[str] = mapped_column(String(32))
     subject_hash: Mapped[str] = mapped_column(String(71), index=True)
     action: Mapped[str] = mapped_column(String(16))
