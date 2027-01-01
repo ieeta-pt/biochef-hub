@@ -1622,6 +1622,43 @@ class StudiesTest(unittest.TestCase):
         self.assertNotIn("mallory", [r["join_request"]["ls_aai_id"] for r in
                                      self.call(self.ana, "GET", requests_, status=200).json()])
 
+    def test_who_made_new_keys_and_is_left_out_of_a_new_version_leaves_too(self):
+        study_id, _, digest = self.study()
+        requests_ = f"/studies/{study_id}/join-requests"
+        self.bruno = Person(self.issuer, "bruno")
+        again = self.call(self.bruno, "POST", requests_,
+                          {"join_request": self.join_request(self.bruno, study_id)}, 201).json()["digest"]
+        self.call(self.ana, "POST", f"{requests_}/{again}/accept", status=204)
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+        digest2 = self.second_version(study_id, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]},
+            {"member": "m-03", "result_key": self.carla.result_key}]).json()["digest"]
+
+        def left():
+            return {r["join_request"]["ls_aai_id"]: r["left_at"] is not None for r in
+                    self.call(self.ana, "GET", requests_, status=200).json()}
+        self.assertEqual(left(), {"bruno": True, "carla": False})
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=404)
+        self.assertNotIn(study_id, [s["study_id"] for s in self.listed(self.bruno)])
+        # Who only gets results leaves the same way.
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", self.version(
+            study_id, 3, digest2, members=[{"member": "m-01", **self.joined[self.ana]}]), 201)
+        self.assertEqual(left(), {"bruno": True, "carla": True})
+
+    def test_a_workflow_added_while_the_study_ends_sees_the_end(self):
+        study_id, _, _ = self.study()
+        end = self.end(study_id, datetime.now(timezone.utc) - timedelta(seconds=2))
+        held = registry._locked
+
+        def locked(session, study):
+            # The study ends just before the workflow gets to hold it.
+            with mock.patch("studies.registry._locked", held):
+                self.send_end(study_id, end, 204)
+            return held(session, study)
+        with mock.patch("studies.registry._locked", side_effect=locked):
+            self.assertIn("the study has ended", self.add(self.bruno, study_id, 409).text)
+        self.assertEqual(self.workflows_of(study_id), {})
+
     def test_refusing_someone_while_a_version_that_lists_them_is_stored(self):
         if not os.environ.get("STUDIES_TEST_DATABASE_URL"):
             self.skipTest("SQLite has no rows to lock: this needs Postgres")

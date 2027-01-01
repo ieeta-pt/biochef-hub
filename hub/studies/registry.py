@@ -117,6 +117,14 @@ def _same_keys(entry: dict, keys: dict) -> bool:
             and entry["result_key"] == keys["result_key"])
 
 
+def _same_person(entry: dict, keys: dict) -> bool:
+    """Whether a member of a version is the person of these keys, who may have made new ones
+    since. A version names who only gets results by their key alone."""
+    if "ls_aai_id" not in entry:
+        return entry["result_key"] == keys["result_key"]
+    return entry["ls_aai_id"] == keys["ls_aai_id"]
+
+
 def _latest(session: Session, study_id: str) -> db.Version | None:
     return session.scalar(select(db.Version).where(db.Version.study_id == study_id)
                           .order_by(db.Version.version.desc()).limit(1))
@@ -552,10 +560,10 @@ def store_version(session: Session, study_id: str, raw: dict, caller: Caller, no
     session.flush()
     for node in raw["nodes"]:
         session.add(db.VersionNode(study_id=study_id, version=version.version, node=node["node"]))
-    # Whoever was in the version before and is not in this one leaves with it. Someone accepted
-    # since then waits for the next.
+    # Whoever was in the version before and is not in this one leaves with it, also with new keys.
+    # Someone accepted since then waits for the next.
     for index, (row, (_, keys)) in enumerate(zip(accepted, joined)):
-        if index not in used and any(_same_keys(entry, keys) for entry in before):
+        if index not in used and any(_same_person(entry, keys) for entry in before):
             row.left_at = now
     if latest is not None:
         _carry_workflows(session, study_id, latest.version, version.version)
@@ -629,15 +637,15 @@ def add_workflow(session: Session, study_id: str, raw: dict, caller: Caller,
                  now: datetime) -> str:
     study = _study(session, study_id)
     keys = _member_of(session, study, caller)
+    # A version stored at the same time carries the workflows it finds: one added after it to the
+    # version before would stay behind. An end stored at the same time is seen here too.
+    study = _locked(session, study_id)
     if _ended(study, now):
         raise RegistryError(409, "the study has ended")
     body = parse(documents.AddWorkflow, raw)
     row = _version(session, study_id, body.study_version)
     if _runs_jobs_in(_loaded(row.document), keys) is None:
         raise RegistryError(403, "only a member of this version who runs jobs adds a workflow")
-    # A version stored at the same time carries the workflows it finds: one added after it to the
-    # version before would stay behind.
-    _locked(session, study_id)
     latest = _latest(session, study_id).version
     if body.study_version != latest:
         raise RegistryError(409, f"the latest version is {latest}")

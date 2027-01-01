@@ -70,7 +70,7 @@ The email is plain text in English, sent once the invitation is kept and with no
 The proposer signs each version after the first the same way, with `previous_digest` naming the latest. In the transaction that stores it:
 
 - **Workflows.** Each workflow of the version before that was not withdrawn is in the new one too, with its `about`, who added it and when. Its nodes decide on it again, because an approval names the study version it is for, and what they decided in the version before stays with that version. No node is asked until a member asks (`/ask`), so `asked_at` starts as `null`.
-- **Who is left out.** A member of the version before who is not in the new one leaves the study with it, as if they had left themselves (below): their join request is kept with `left_at`, since the versions that name them still need it. Someone accepted since the last version, and not in the new one either, stays and waits for the next.
+- **Who is left out.** A member of the version before who is not in the new one leaves the study with it, as if they had left themselves (below), also if they made new keys since and the proposer accepted them: their join request is kept with `left_at`, since the versions that name them still need it. Someone who joined since the last version, and is not in the new one either, stays and waits for the next.
 
 Until a node approves the new version, the one it approved before holds there, with its workflows.
 
