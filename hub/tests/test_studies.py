@@ -26,7 +26,9 @@ import jwt
 import requests
 import uvicorn
 from alembic import command
+from alembic.autogenerate import compare_metadata
 from alembic.config import Config
+from alembic.migration import MigrationContext
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, rsa
@@ -1514,6 +1516,305 @@ class StudiesTest(unittest.TestCase):
         self.assertEqual(datetime.fromisoformat(workflow["asked_at"]), added)
         self.assertEqual(workflow["added_at"], workflow["asked_at"])
 
+    # A new version of a study that has workflows
+
+    def second_version(self, study_id, digest, status=201, **changes):
+        body = self.version(study_id, 2, digest, **changes)
+        return self.call(self.ana, "POST", f"/studies/{study_id}/versions", body, status)
+
+    def workflows_of(self, study_id):
+        view = self.call(self.ana, "GET", f"/studies/{study_id}", status=200).json()
+        return {(w["study_version"], w["digest"]): w for w in view["workflows"]}
+
+    def test_a_new_version_keeps_the_workflows_and_each_is_decided_again(self):
+        study_id, _, digest = self.study()
+        about = {"name": "Count reads", "canvas": {"nodes": []}}
+        kept = self.add(self.bruno, study_id, about=about).json()["digest"]
+        gone = self.add(self.bruno, study_id, workflow={**self.WORKFLOW, "edges": []}).json()["digest"]
+        self.call(self.bruno, "POST", f"/studies/{study_id}/workflows/{gone}/withdraw", status=204)
+        for decision in (self.a.decide(1, digest), self.a.decide(2, kept, study=digest)):
+            self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=decision).status_code, 204)
+        digest2 = self.second_version(study_id, digest).json()["digest"]
+
+        found = self.workflows_of(study_id)
+        self.assertEqual(set(found), {(1, kept), (1, gone), (2, kept)})
+        first, second = found[(1, kept)], found[(2, kept)]
+        self.assertEqual((second["about"], second["added_by"], second["added_at"]),
+                         (about, "m-02", first["added_at"]))
+        # What a node decided in version 1 holds there only.
+        self.assertIsNotNone(first["asked_at"])
+        self.assertIsNone(second["asked_at"])
+        self.assertEqual([[n["state"] for n in w["nodes"]] for w in (first, second)],
+                         [["approved", "pending"], ["pending", "pending"]])
+        # No node gets it in version 2 until a member asks.
+        self.assertEqual(self.pending(), [("study", digest2)])
+        self.call(self.ana, "POST", f"/studies/{study_id}/workflows/{kept}/ask", status=204)
+        self.assertEqual(self.pending(), [("study", digest2), ("workflow", kept)])
+        self.assertEqual([p["version"] for p in self.internal.get(INTERNAL + "/nodes/silo-a/pending")
+                          .json()["pending_approvals"]], [2, 2])
+        for decision in (self.a.decide(3, digest2), self.a.decide(4, kept, study=digest2, action="refuse")):
+            self.assertEqual(self.internal.post(INTERNAL + "/decisions", json=decision).status_code, 204)
+        self.assertEqual(self.pending(), [])
+        found = self.workflows_of(study_id)
+        self.assertEqual([found[(v, kept)]["nodes"][0]["state"] for v in (1, 2)], ["approved", "refused"])
+        self.assertEqual([len(found[(v, kept)]["nodes"][0]["decisions"]) for v in (1, 2)], [1, 1])
+
+    def test_a_workflow_goes_only_to_the_latest_version(self):
+        study_id, _, digest = self.study()
+        self.second_version(study_id, digest)
+        self.assertIn("the latest version is 2", self.add(self.bruno, study_id, 409).text)
+        path = f"/studies/{study_id}/workflows"
+        self.call(self.bruno, "POST", path, {"study_version": 3, "workflow": self.WORKFLOW}, 404)
+        self.call(self.bruno, "POST", path, {"study_version": 2, "workflow": self.WORKFLOW}, 201)
+
+    def test_a_workflow_is_withdrawn_from_every_version(self):
+        study_id, _, digest = self.study()
+        workflow = self.add(self.bruno, study_id).json()["digest"]
+        digest2 = self.second_version(study_id, digest).json()["digest"]
+        self.call(self.bruno, "POST", f"/studies/{study_id}/workflows/{workflow}/withdraw", status=204)
+        self.assertEqual([w["withdrawn"] for w in self.workflows_of(study_id).values()], [True, True])
+        # silo-b still has version 1 before it, and is not shown the workflow there either.
+        self.assertEqual(self.pending("silo-b"), [("study", digest), ("study", digest2)])
+        # The next version starts without it, so it can be shared again.
+        body = self.version(study_id, 3, digest2)
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", body, 201)
+        self.assertNotIn((3, workflow), self.workflows_of(study_id))
+        self.call(self.ana, "POST", f"/studies/{study_id}/workflows",
+                  {"study_version": 3, "workflow": self.WORKFLOW}, 201)
+        self.assertEqual(self.workflows_of(study_id)[(3, workflow)]["added_by"], "m-01")
+
+    def test_a_node_past_a_version_is_not_shown_its_workflows(self):
+        study_id, _, digest = self.study()
+        self.add(self.bruno, study_id)
+        digest2 = self.second_version(study_id, digest).json()["digest"]
+        self.assertEqual([kind for kind, _ in self.pending()], ["study", "study", "workflow"])
+        self.internal.post(INTERNAL + "/decisions", json=self.a.decide(1, digest2))
+        self.assertEqual(self.pending(), [])
+
+    def test_who_is_left_out_of_a_new_version_leaves_with_it(self):
+        study_id, _, digest = self.study()
+        requests_ = f"/studies/{study_id}/join-requests"
+        workflow = self.add(self.bruno, study_id).json()["digest"]
+        self.join(self.mallory, study_id)
+        listed = {r["join_request"]["ls_aai_id"]: r for r in
+                  self.call(self.ana, "GET", requests_, status=200).json()}
+        node = f"{INTERNAL}/nodes/silo-b/studies/{study_id}/versions/1/joining"
+        joining = self.internal.get(node).json()
+        # A version names him, so nodes still need his request: it is not refused.
+        self.assertIn("a new version without them takes them out", self.call(
+            self.ana, "POST", f"{requests_}/{listed['bruno']['digest']}/refuse", status=409).text)
+        self.second_version(study_id, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]},
+            {"member": "m-03", "result_key": self.carla.result_key}])
+
+        left = {r["join_request"]["ls_aai_id"]: r["left_at"] for r in
+                self.call(self.ana, "GET", requests_, status=200).json()}
+        self.assertIsNotNone(left["bruno"])
+        # Who stays, and who was accepted since version 1 and waits for the next, do not.
+        self.assertEqual((left["carla"], left["mallory"]), (None, None))
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=404)
+        self.assertNotIn(study_id, [s["study_id"] for s in self.listed(self.bruno)])
+        self.call(self.mallory, "GET", f"/studies/{study_id}", status=200)
+        self.assertEqual(self.internal.get(node).json(), joining)
+        self.assertEqual(self.workflows_of(study_id)[(2, workflow)]["added_by"], None)
+        # One no version lists yet is refused as before.
+        self.call(self.ana, "POST", f"{requests_}/{listed['mallory']['digest']}/refuse", status=204)
+        self.assertNotIn("mallory", [r["join_request"]["ls_aai_id"] for r in
+                                     self.call(self.ana, "GET", requests_, status=200).json()])
+
+    def test_who_made_new_keys_and_is_left_out_of_a_new_version_leaves_too(self):
+        study_id, _, digest = self.study()
+        requests_ = f"/studies/{study_id}/join-requests"
+        self.bruno = Person(self.issuer, "bruno")
+        again = self.call(self.bruno, "POST", requests_,
+                          {"join_request": self.join_request(self.bruno, study_id)}, 201).json()["digest"]
+        self.call(self.ana, "POST", f"{requests_}/{again}/accept", status=204)
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=200)
+        digest2 = self.second_version(study_id, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]},
+            {"member": "m-03", "result_key": self.carla.result_key}]).json()["digest"]
+
+        def left():
+            return {r["join_request"]["ls_aai_id"]: r["left_at"] is not None for r in
+                    self.call(self.ana, "GET", requests_, status=200).json()}
+        self.assertEqual(left(), {"bruno": True, "carla": False})
+        self.call(self.bruno, "GET", f"/studies/{study_id}", status=404)
+        self.assertNotIn(study_id, [s["study_id"] for s in self.listed(self.bruno)])
+        # Who only gets results leaves the same way.
+        self.call(self.ana, "POST", f"/studies/{study_id}/versions", self.version(
+            study_id, 3, digest2, members=[{"member": "m-01", **self.joined[self.ana]}]), 201)
+        self.assertEqual(left(), {"bruno": True, "carla": True})
+
+    def test_a_workflow_added_while_the_study_ends_sees_the_end(self):
+        study_id, _, _ = self.study()
+        end = self.end(study_id, datetime.now(timezone.utc) - timedelta(seconds=2))
+        held = registry._locked
+
+        def locked(session, study):
+            # The study ends just before the workflow gets to hold it.
+            with mock.patch("studies.registry._locked", held):
+                self.send_end(study_id, end, 204)
+            return held(session, study)
+        with mock.patch("studies.registry._locked", side_effect=locked):
+            self.assertIn("the study has ended", self.add(self.bruno, study_id, 409).text)
+        self.assertEqual(self.workflows_of(study_id), {})
+
+    def test_refusing_someone_while_a_version_that_lists_them_is_stored(self):
+        if not os.environ.get("STUDIES_TEST_DATABASE_URL"):
+            self.skipTest("SQLite has no rows to lock: this needs Postgres")
+        study_id, _, digest = self.study()
+        request, joined = self.join(self.mallory, study_id)
+        v2 = self.version(study_id, 2, digest, members=[
+            {"member": "m-01", **self.joined[self.ana]}, {"member": "m-02", **self.joined[self.bruno]},
+            {"member": "m-03", "result_key": self.carla.result_key},
+            {"member": "m-04", **{k: request[k] for k in
+                                  ("ls_aai_id", "signing_key", "result_key", "binding_token")}}])
+        clients = [TestClient(members_app(self.settings, self.database)) for _ in range(2)]
+        answers = {}
+        # The version has read who is accepted, and holds on until the refusal had its chance.
+        refused = threading.Event()
+        carry, gone = registry._carry_workflows, registry._of_request
+
+        def carried(*args):
+            refused.wait(timeout=2)
+            return carry(*args)
+
+        def deleted(*args, **kwargs):
+            refused.set()
+            return gone(*args, **kwargs)
+
+        def send(name, index, path, body):
+            answers[name] = clients[index].post(API + path, json=body, headers=self.ana.headers)
+        threads = [threading.Thread(target=send, args=args) for args in (
+            ("version", 0, f"/studies/{study_id}/versions", v2),
+            ("refuse", 1, f"/studies/{study_id}/join-requests/{joined}/refuse", None))]
+        with mock.patch("studies.registry._carry_workflows", side_effect=carried), \
+                mock.patch("studies.registry._of_request", side_effect=deleted):
+            threads[0].start()
+            time.sleep(0.5)
+            threads[1].start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((answers["version"].status_code, answers["refuse"].status_code), (201, 409),
+                         [answers[name].text for name in ("version", "refuse")])
+        self.assertIn(joined, [r["digest"] for r in self.call(
+            self.ana, "GET", f"/studies/{study_id}/join-requests", status=200).json()])
+
+    def test_two_versions_at_once_and_a_workflow_with_them(self):
+        if not os.environ.get("STUDIES_TEST_DATABASE_URL"):
+            self.skipTest("SQLite has no rows to lock: this needs Postgres")
+        study_id, _, digest = self.study()
+        ready = threading.Barrier(3)
+        answers = {}
+
+        def send(name, person, path, body):
+            headers = person.headers
+            ready.wait()
+            answers[name] = self.members.post(API + path, json=body, headers=headers)
+        versions = f"/studies/{study_id}/versions"
+        threads = [threading.Thread(target=send, args=args) for args in (
+            ("two", self.ana, versions, self.version(study_id, 2, digest)),
+            ("other two", self.ana, versions, self.version(study_id, 2, digest, goal="Other")),
+            ("workflow", self.bruno, f"/studies/{study_id}/workflows",
+             {"study_version": 1, "workflow": self.WORKFLOW}))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(sorted(answers[name].status_code for name in ("two", "other two")), [201, 409])
+        # The workflow came first, and version 2 has it, or it is told of version 2.
+        kept = answers["workflow"].status_code
+        self.assertIn(kept, (201, 409), answers["workflow"].text)
+        self.assertEqual([v for v, _ in self.workflows_of(study_id)], [1, 2] if kept == 201 else [])
+
+    def test_the_migration_says_which_version_each_decision_is_for(self):
+        self.members.close()
+        self.internal.close()
+        self.database.engine.dispose()
+        url = os.environ.get("STUDIES_TEST_DATABASE_URL")
+        if url:
+            engine = create_engine(url)
+            with engine.begin() as connection:
+                connection.execute(text("DROP SCHEMA public CASCADE; CREATE SCHEMA public"))
+            engine.dispose()
+        else:
+            url = f"sqlite:///{self.folder}/made-with-0004.db"
+        config = Config()
+        config.set_main_option("script_location", str(MIGRATIONS))
+        config.attributes["url"] = url
+        command.upgrade(config, "0004")
+
+        draft = self.draft()
+        study_id = documents.study_id_of(draft)
+        members = [{"member": "m-01", **draft["proposer"]}]
+        v1 = self.version(study_id, members=members)
+        v2 = self.version(study_id, 2, documents.version_digest(v1), members=members)
+        digests = [documents.version_digest(v) for v in (v1, v2)]
+        workflow = documents.digest(self.WORKFLOW)
+        added = datetime(2026, 12, 20, 10, 0, tzinfo=timezone.utc)
+        engine = create_engine(url)
+        tables = MetaData()
+        table = lambda name: Table(name, tables, autoload_with=engine)  # noqa: E731
+        with engine.begin() as connection:
+            connection.execute(insert(table("studies")).values(
+                study_id=study_id, draft=documents.canonical(draft), proposer=f"{self.issuer.url}#ana",
+                goal="Count reads", created_at=added, ends_at=datetime(2030, 1, 1, tzinfo=timezone.utc),
+                delete_after=datetime(2030, 2, 1, tzinfo=timezone.utc)))
+            for number, document in enumerate((v1, v2), 1):
+                connection.execute(insert(table("versions")).values(
+                    study_id=study_id, version=number, digest=documents.version_digest(document),
+                    document=documents.canonical(document), stored_at=added))
+                for node in ("silo-a", "silo-b"):
+                    connection.execute(insert(table("version_nodes")).values(
+                        study_id=study_id, version=number, node=node))
+            connection.execute(insert(table("workflows")).values(
+                study_id=study_id, study_version=1, digest=workflow, asked_at=added,
+                document=documents.canonical(self.WORKFLOW), added_by=f"{self.issuer.url}#ana",
+                withdrawn=False, stored_at=added))
+            for approval in (self.a.decide(1, digests[0]), self.a.decide(2, digests[1]),
+                             self.a.decide(3, workflow, study=digests[0])):
+                decision = approval["decision"]
+                connection.execute(insert(table("decisions")).values(
+                    node="silo-a", decision_id=approval["decision_id"], study_id=study_id,
+                    subject_type=decision["subject_type"], subject_hash=decision["subject_hash"],
+                    action="approve", document=documents.canonical(decision),
+                    signature=approval["signature"], at=added, stored_at=added))
+        engine.dispose()
+
+        def versions():
+            engine = create_engine(url)
+            with engine.connect() as connection:
+                rows = connection.execute(text(
+                    "SELECT decision_id, study_version FROM decisions ORDER BY decision_id")).all()
+            engine.dispose()
+            return [tuple(row) for row in rows]
+        command.upgrade(config, "0005")
+        self.assertEqual(versions(), [(1, 1), (2, 2), (3, 1)])
+        # The same workflow fits in version 2 now, and the way back keeps only that one.
+        engine = create_engine(url)
+        with engine.begin() as connection:
+            workflows = Table("workflows", MetaData(), autoload_with=engine)
+            connection.execute(insert(workflows).values(
+                study_id=study_id, study_version=2, digest=workflow, asked_at=added,
+                document=documents.canonical(self.WORKFLOW), added_by=f"{self.issuer.url}#ana",
+                withdrawn=False, stored_at=added))
+        engine.dispose()
+        command.downgrade(config, "0004")
+        engine = create_engine(url)
+        with engine.connect() as connection:
+            self.assertEqual(connection.execute(text(
+                "SELECT study_version FROM workflows")).all(), [(2,)])
+            self.assertEqual(connection.execute(text(
+                "SELECT decision_id FROM decisions ORDER BY decision_id")).all(), [(1,), (2,)])
+        engine.dispose()
+        command.upgrade(config, "head")
+        self.assertEqual(versions(), [(1, 1), (2, 2)])
+
+    def test_the_tables_are_the_ones_the_code_says(self):
+        with self.database.engine.connect() as connection:
+            found = compare_metadata(MigrationContext.configure(connection), db.Base.metadata)
+        self.assertEqual(found, [])
+
     # Ending a study before its date, and leaving it
 
     def end(self, study_id, ends_at, version=1, person=None, **changes):
@@ -1604,7 +1905,8 @@ class StudiesTest(unittest.TestCase):
     def test_after_the_end_only_a_new_version_takes_anything(self):
         study_id, _, digest = self.study()
         workflow = self.add(self.bruno, study_id, ask=False).json()["digest"]
-        self.send_end(study_id, self.end(study_id, datetime.now(timezone.utc)), 204)
+        end = self.end(study_id, datetime.now(timezone.utc))
+        self.send_end(study_id, end, 204)
         path = f"/studies/{study_id}"
         for person, method, route, body in (
             (self.bruno, "POST", "/workflows", {"study_version": 1, "workflow": {
@@ -1619,7 +1921,10 @@ class StudiesTest(unittest.TestCase):
                               self.call(person, method, path + route, body, 409).text)
         v2 = self.version(study_id, 2, digest, ends_at="2031-01-01T00:00:00Z")
         self.call(self.ana, "POST", f"{path}/versions", v2, 201)
-        self.assertIsNone(self.call(self.bruno, "GET", path, status=200).json()["end"])
+        view = self.call(self.bruno, "GET", path, status=200).json()
+        self.assertIsNone(view["end"])
+        # A node that has not approved version 2 still goes by the end of version 1.
+        self.assertEqual([version["end"] for version in view["versions"]], [end, None])
         self.call(self.bruno, "POST", f"{path}/workflows/{workflow}/ask", status=204)
         self.call(self.ana, "POST", f"{path}/invitations",
                   {"email": "dora@example.org", "role": "runs_jobs"}, 201)
